@@ -253,10 +253,14 @@ class GenAILLM(LLM):
         on_text: Optional[Callable[[str], None]] = None,
         cancel: Optional[threading.Event] = None,
         max_new_tokens: Optional[int] = None,
+        stats: Optional[Any] = None,
     ) -> str:
         """
         Generates text for a rendered prompt, calling `on_text` for each decoded chunk.
-        Generation stops at the next token once `cancel` is set.
+        Generation stops at the next token once `cancel` is set. With `stats` (an
+        `app.metrics.GenerationStats`), the wait for the LLM lock is observed as queue wait,
+        the call is timed from the moment the LLM is free, and TTFT and token counts are
+        taken from the OpenVINO GenAI perf metrics.
 
         Returns:
             str: The generated text.
@@ -279,6 +283,8 @@ class GenAILLM(LLM):
         parts: List[str] = []
 
         def streamer(text: str):
+            if stats is not None:
+                stats.step(engine=True)
             parts.append(text)
             if on_text is not None:
                 on_text(text)
@@ -286,11 +292,17 @@ class GenAILLM(LLM):
                 return openvino_genai.StreamingStatus.CANCEL
             return openvino_genai.StreamingStatus.RUNNING
 
+        queued = time.perf_counter()
         with self._lock:
             if cancel is not None and cancel.is_set():
                 return ""
-            self.ov_pipe.generate(prompt, generation_config, streamer)
+            if stats is not None:
+                stats.queue_acquired(queued)
+                stats.start(engine=True)
+            result = self.ov_pipe.generate(prompt, generation_config, streamer)
 
+        if stats is not None:
+            stats.from_perf_metrics(getattr(result, "perf_metrics", None))
         return "".join(parts)
 
     def generate_text(self, prompt: str, max_new_tokens: Optional[int] = None) -> str:
@@ -319,10 +331,11 @@ class GenAILLM(LLM):
         texts = TextQueue()
         cancel = threading.Event()
         errors: list = []
+        stats = _generation_stats(run_manager)
 
         def work():
             try:
-                self.stream_text(prompt, on_text=texts.put, cancel=cancel)
+                self.stream_text(prompt, on_text=texts.put, cancel=cancel, stats=stats)
             except Exception as exc:
                 errors.append(exc)
             finally:
@@ -340,3 +353,13 @@ class GenAILLM(LLM):
 
         if errors:
             raise errors[0]
+
+
+def _generation_stats(run_manager: Optional[CallbackManagerForLLMRun]):
+    """The per-request `GenerationStats` of an `app.metrics.GenerationCallback`, if any."""
+
+    for handler in getattr(run_manager, "handlers", None) or ():
+        stats = getattr(handler, "generation_stats", None)
+        if stats is not None:
+            return stats
+    return None

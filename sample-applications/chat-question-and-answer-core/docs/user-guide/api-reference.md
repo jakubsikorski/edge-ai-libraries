@@ -4,7 +4,7 @@
 .. swagger-plugin:: _assets/chatqna-api.yml
 ```hide_directive-->
 
-The Chat Q&A Core sample application exposes REST APIs for health checks, document ingestion, chat inference, and runtime-specific model/device inspection.
+The Chat Q&A Core sample application exposes REST APIs for health checks, document ingestion, chat inference, Prometheus metrics, and runtime-specific model/device inspection.
 
 The full OpenAPI specification is available in [`_assets/chatqna-api.yml`](_assets/chatqna-api.yml).
 
@@ -38,6 +38,7 @@ Examples in this guide assume Docker Compose default networking and ports from t
 | **Document Ingestion API**     | `GET /documents`, `POST /documents`, `DELETE /documents` | Document upload/listing/deletion for vector store management. |
 | **Device API (OpenVINO only)** | `GET /devices`, `GET /devices/{device}`                  | OpenVINO device discovery and device properties.              |
 | **Chat API**                   | `POST /chat`                                             | Question answering with streamed or non-streamed response.    |
+| **Metrics API**                | `GET /metrics`                                           | Prometheus metrics of `/chat` requests and LLM generation.    |
 
 > **Runtime note:**
 >
@@ -315,6 +316,46 @@ or `NPU`, independently per model.
 | `NPU_EMBEDDING_BATCH` | `4` | Static batch size of the embedding model on NPU. |
 | `NPU_RERANKER_BATCH` | `2` | Static batch size of the reranker on NPU. |
 | `NPU_ENCODER_SEQ_LEN` | `512` | Static sequence length of the embedding model and reranker on NPU. |
+
+### `GET /metrics`
+
+Returns Prometheus metrics in the text exposition format (`text/plain; version=0.0.4`), for
+example for a Prometheus or Telegraf scrape of the backend (`http://<backend>:8888/v1/chatqna/metrics`).
+
+Example:
+
+```bash
+curl -X GET "http://<HOST_IP>:8102/v1/chatqna/metrics"
+```
+
+Every series has the labels `model` (`LLM_MODEL_ID`), `device` (`LLM_DEVICE`) and `precision`
+(LLM weight format: `int8` on CPU/GPU, `int4` on NPU, `unknown` with Ollama). Durations are in
+seconds.
+
+| Series | Type | Description |
+|---|---|---|
+| `chatqna_ttft_seconds` | histogram | LLM call start to the first generated token. Excludes retrieval and the generation-lock wait. Streamed answers only. |
+| `chatqna_queue_wait_seconds` | histogram | Wait for the LLM, from before to after acquiring its lock: the generation lock with `RETURN_SOURCES`, and with the LLM on NPU also the NPU lock (on every streamed path). Not observed with the LLM on CPU/GPU without `RETURN_SOURCES` (no lock there), or when the client leaves while waiting. |
+| `chatqna_decode_tokens_per_second` | histogram | `(output tokens - 1) / (last token time - first token time)`, for streamed answers of at least 2 tokens. Tokens are counted with the model tokenizer (OpenVINO runtime only). |
+| `chatqna_request_seconds` | histogram | Successful `/chat` request, from request received to the last byte sent, including retrieval and queue wait. |
+| `chatqna_requests_total` | counter | `/chat` requests by `outcome`: `ok`, `error` (5xx response, or a failure before or after the stream starts), `timeout` (always `0`; the service has no request timeout). |
+| `chatqna_requests_in_flight` | gauge | `/chat` requests being processed. |
+| `chatqna_retrieval_seconds` | histogram | Question embedding and vector search. |
+| `chatqna_rerank_seconds` | histogram | Reranking (when enabled). |
+| `chatqna_input_tokens_total` | counter | Rendered prompt tokens of streamed answers (OpenVINO runtime). |
+| `chatqna_output_tokens_total` | counter | Generated tokens of streamed answers (OpenVINO runtime). |
+
+Notes:
+
+- Each `/chat` request is counted once. Rejected requests (`422`, `413`) and requests whose
+  client disconnects before the last byte are not counted as `ok` or `error`.
+- TTFT, decode rate and token counts are recorded only for answers that completed. With the
+  LLM on NPU they come from the OpenVINO GenAI performance metrics.
+- Without `RETURN_SOURCES` on CPU/GPU, token times come from the LangChain stream and the
+  answer is recounted with the tokenizer without special tokens. An end-of-sequence token
+  is then timed but not counted, so for answers that end with it the decode rate is low by
+  one step in `output tokens - 1` (under 1 % for answers over 100 tokens).
+- Histograms and counters are cumulative since the service started.
 
 ### `GET /ollama-models` (Ollama runtime)
 

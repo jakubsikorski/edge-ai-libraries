@@ -89,7 +89,7 @@ http://<HOST_IP>:8102/v1/chatqna
 
 ## Decision Logic
 
-- If scope is omitted, run `core` checks first (`/health`, `/model`, docs/openapi).
+- If scope is omitted, run `core` checks first (`/health`, `/model`, `/metrics`, docs/openapi).
 - If runtime is `openvino`, include `/devices` checks.
 - If runtime is `ollama`, include `/ollama-models` and optional `/ollama-model` checks.
 - If user asks for full validation, run `all` checks.
@@ -132,6 +132,8 @@ echo "${BASE_URL}"
 ```bash
 curl -sS -w "\nHTTP_STATUS:%{http_code}\n" "${BASE_URL}/health"
 curl -sS -w "\nHTTP_STATUS:%{http_code}\n" "${BASE_URL}/model"
+curl -sS -o /dev/null -w "HTTP_STATUS:%{http_code}\n" "${BASE_URL}/metrics"
+curl -sS "${BASE_URL}/metrics" | grep -E '^chatqna_requests_total'
 curl -sS -w "\nHTTP_STATUS:%{http_code}\n" "http://${HOST_IP}:8102/v1/chatqna/docs"
 curl -sS -w "\nHTTP_STATUS:%{http_code}\n" "http://${HOST_IP}:8102/v1/chatqna/openapi.json"
 ```

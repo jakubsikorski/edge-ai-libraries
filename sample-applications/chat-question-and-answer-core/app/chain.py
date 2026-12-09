@@ -1,6 +1,7 @@
 from .config import config
 from .document import load_file_document
 from .logger import logger
+from . import metrics
 from .openvino_xpu import PromptTooLongError
 from langchain_classic.retrievers.contextual_compression import ContextualCompressionRetriever
 from langchain_community.vectorstores import FAISS
@@ -16,6 +17,7 @@ import os
 import json
 import importlib
 import threading
+import time
 import pandas as pd
 
 vectorstore = None
@@ -110,7 +112,7 @@ def build_chain(retriever=None):
 
     if retriever:
         def context(query):
-            docs = fit_documents(retriever.invoke(query), query, plain_context)
+            docs = fit_documents(_timed_retrieve(retriever, query), query, plain_context)
             return plain_context(docs)
     else:
         context = default_context
@@ -128,6 +130,34 @@ def build_chain(retriever=None):
     return chain
 
 
+def _timed_retrieve(retriever, query: str):
+    """
+    Runs `retriever` for the default `/chat` context, timing retrieval and reranking
+    separately. A reranking retriever is run in its two steps, as
+    ContextualCompressionRetriever does.
+    """
+
+    start = time.perf_counter()
+    if not isinstance(retriever, ContextualCompressionRetriever):
+        docs = retriever.invoke(query)
+        metrics.observe_since(metrics.RETRIEVAL_SECONDS, start)
+        return docs
+
+    docs = retriever.base_retriever.invoke(query)
+    metrics.observe_since(metrics.RETRIEVAL_SECONDS, start)
+    if not docs:
+        return []
+    start = time.perf_counter()
+    docs = list(retriever.base_compressor.compress_documents(docs, query))
+    metrics.observe_since(metrics.RERANK_SECONDS, start)
+    return docs
+
+
+def _tokenizer():
+    # Hugging Face tokenizer of the OpenVINO LLM on CPU/GPU; None for Ollama and NPU.
+    return getattr(getattr(llm, "pipeline", None), "tokenizer", None)
+
+
 async def process_query(chain=None, query: str = ""):
     """
     Processes a query using the provided chain and yields the results asynchronously.
@@ -138,8 +168,12 @@ async def process_query(chain=None, query: str = ""):
         str: The processed data chunks in the format "data: {chunk}\n\n".
     """
 
-    async for chunk in chain.astream(query):
+    callback = metrics.GenerationCallback(_tokenizer())
+    async for chunk in chain.astream(query, config={"callbacks": [callback]}):
         yield f"data: {chunk}\n\n"
+    # Only completed answers are recorded (not failures or client disconnects). The token
+    # recount runs on the metrics thread, off the event loop and the response.
+    metrics.record_later(callback.record)
 
 
 def retrieve_documents(query: str):
@@ -168,13 +202,17 @@ def retrieve_documents(query: str):
         },
         search_type=config._SEARCH_METHOD,
     )
+    start = time.perf_counter()
     candidates = base_retriever.invoke(query)
+    metrics.observe_since(metrics.RETRIEVAL_SECONDS, start)
 
     if not config._ENABLE_RERANK or not candidates:
         return list(candidates)
 
     reranker.top_n = config.RERANK_TOP_N
+    start = time.perf_counter()
     reranked = reranker.compress_documents(candidates, query)
+    metrics.observe_since(metrics.RERANK_SECONDS, start)
     results = []
     for doc in reranked:
         idx = doc.metadata.get("id")
@@ -374,7 +412,9 @@ def answer_with_sources(query: str):
     """
 
     docs = fit_documents(retrieve_documents(retrieval_query(query)), query)
+    wait = time.perf_counter()
     with _generation_lock:
+        metrics.observe_since(metrics.QUEUE_WAIT_SECONDS, wait)
         answer = build_answer_chain().invoke(
             {"context": format_labelled_context(docs), "question": query}
         )
@@ -382,17 +422,52 @@ def answer_with_sources(query: str):
     return answer, build_sources(docs)
 
 
-def _generate(prompt_text: str, streamer, cancel: threading.Event, errors: list) -> None:
+def _count_steps(streamer, stats) -> None:
+    """
+    Wraps `streamer.put`, which `generate()` calls first with the prompt ids and then once
+    per decoding step with the new token ids, to time and count generated tokens.
+    """
+
+    put = getattr(streamer, "put", None)
+    if put is None:
+        return
+    prompt_seen = False
+
+    def counted_put(value):
+        nonlocal prompt_seen
+        try:
+            tokens = int(value.numel()) if hasattr(value, "numel") else int(getattr(value, "size", 1))
+            if prompt_seen:
+                stats.step(tokens=tokens, engine=True)
+            else:
+                prompt_seen = True
+                stats.input_tokens = tokens
+        except Exception:
+            logger.debug("Token step not recorded.", exc_info=True)
+        put(value)
+
+    streamer.put = counted_put
+
+
+def _generate(prompt_text: str, streamer, cancel: threading.Event, errors: list, stats=None) -> None:
+    stats = stats if stats is not None else metrics.GenerationStats()
     try:
+        wait = time.perf_counter()
         while not _generation_lock.acquire(timeout=0.1):
             if cancel.is_set():
                 return
         try:
             if cancel.is_set():
                 return
-            elif _is_genai():
+            if _is_genai():
+                # GenAILLM observes the wait once it also holds its own (NPU) lock.
+                stats.queue_started = wait
+            else:
+                metrics.observe_since(metrics.QUEUE_WAIT_SECONDS, wait)
+            if _is_genai():
                 llm.stream_text(
-                    prompt_text, on_text=streamer.put, cancel=cancel, max_new_tokens=config.MAX_TOKENS
+                    prompt_text, on_text=streamer.put, cancel=cancel, max_new_tokens=config.MAX_TOKENS,
+                    stats=stats,
                 )
             else:
                 from transformers import StoppingCriteria, StoppingCriteriaList
@@ -401,6 +476,7 @@ def _generate(prompt_text: str, streamer, cancel: threading.Event, errors: list)
                     def __call__(self, input_ids, scores, **kwargs):
                         return cancel.is_set()
 
+                stats.start(engine=True)
                 llm.pipeline(
                     prompt_text,
                     streamer=streamer,
@@ -408,6 +484,8 @@ def _generate(prompt_text: str, streamer, cancel: threading.Event, errors: list)
                     max_new_tokens=config.MAX_TOKENS,
                     return_full_text=False,
                 )
+            if not cancel.is_set():
+                stats.record()
         finally:
             _generation_lock.release()
     except Exception as exc:
@@ -434,20 +512,28 @@ async def stream_answer(prompt_text: str):
         streamer = TextIteratorStreamer(
             llm.pipeline.tokenizer, timeout=None, skip_prompt=True, skip_special_tokens=True
         )
+    stats = metrics.GenerationStats()
+    if not _is_genai():
+        _count_steps(streamer, stats)
     cancel = threading.Event()
     errors: list = []
     threading.Thread(
-        target=_generate, args=(prompt_text, streamer, cancel, errors), daemon=True
+        target=_generate, args=(prompt_text, streamer, cancel, errors, stats), daemon=True
     ).start()
+    finished = False
     try:
         while True:
             # Abandoned on cancellation (client disconnect); streamer.end() unblocks the thread.
             chunk = await anyio.to_thread.run_sync(next, streamer, None, abandon_on_cancel=True)
             if chunk is None:
+                finished = True
                 break
             yield chunk
     finally:
-        cancel.set()
+        # generate() ends the streamer before the pipeline returns: a consumer that read
+        # to the end must not cancel, so the completed generation is still recorded.
+        if not finished:
+            cancel.set()
 
     if errors:
         raise errors[0]
@@ -468,11 +554,13 @@ async def process_query_with_sources(query: str = ""):
     yield f"event: sources\ndata: {json.dumps({'sources': build_sources(docs)})}\n\n"
 
     inputs = {"context": format_labelled_context(docs), "question": query}
+    callback = None
     if hasattr(llm, "pipeline") or _is_genai():
         # Same text as `prompt | llm` sends (ChatPromptValue.to_string()).
         chunks = stream_answer(prompt.invoke(inputs).to_string())
     else:
-        chunks = build_answer_chain().astream(inputs)
+        callback = metrics.GenerationCallback(_tokenizer())
+        chunks = build_answer_chain().astream(inputs, config={"callbacks": [callback]})
 
     # Closes the inner generator (and cancels generation) as soon as the client goes away.
     async with contextlib.aclosing(chunks):
@@ -480,6 +568,8 @@ async def process_query_with_sources(query: str = ""):
             frame = sse_data(chunk)
             if frame:
                 yield frame
+    if callback is not None:
+        metrics.record_later(callback.record)
 
 
 def create_faiss_vectordb(file_path: str = "", chunk_size=1000, chunk_overlap=200):
