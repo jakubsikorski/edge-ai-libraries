@@ -8,7 +8,7 @@ SSE) with the pipeline replaced by a fake that reports chunk timings. No model
 weights, GPU or network needed.
 
 Run:
-    pytest tests/functional/test_metrics.py -m tier1 -v
+    pytest tests/functional/test_transcription_metrics.py -m tier1 -v
 """
 import os
 import tempfile
