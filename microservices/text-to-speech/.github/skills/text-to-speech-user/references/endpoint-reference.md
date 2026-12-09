@@ -14,6 +14,7 @@ Full request/response fields for every endpoint. Base URL:
 - [GET /v1/audio/voices](#get-v1audiovoices)
 - [GET /v1/model-info](#get-v1model-info)
 - [GET /v1/performance](#get-v1performance)
+- [GET /metrics](#get-metrics)
 - [POST /v1/audio/speech](#post-v1audiospeech)
 - [POST /v1/audio/speech/stream](#post-v1audiospeechstream)
 - [Sessions](#sessions)
@@ -63,6 +64,22 @@ monitoring/capacity-planning integrations rather than end-user client code.
 
 ```json
 {"latency": {"...": "..."}}
+```
+
+## `GET /metrics`
+
+Prometheus text exposition for scraping (monitoring integrations, not
+end-user client code). Series: `tts_time_to_first_audio_seconds`,
+`tts_generate_seconds`, `tts_rtf`, optional `tts_queue_wait_seconds`
+(histograms); `tts_requests_total{outcome="ok|error|timeout"}` (counter);
+`tts_requests_in_flight` (gauge). Labels: `model`, `device`, `precision`,
+`outcome`. Caller-input rejections (400/422), client disconnects and startup
+warm-up are not counted; 5xx and streams that fail after HTTP 200 count as
+`error`. With several uvicorn workers set `PROMETHEUS_MULTIPROC_DIR` to an
+empty writable directory. Full rules: `docs/user-guide/api-reference.md`.
+
+```bash
+curl --noproxy '*' http://127.0.0.1:8011/metrics
 ```
 
 ---

@@ -50,6 +50,7 @@ Text To Speech microservice.
 | Device support | `CPU`/`GPU` work for Kokoro and SpeechT5; `NPU` is **accepted** as a config/request value but **non-functional for every model** — see `model-and-device-config.md` for the per-model failure behavior |
 | Known-broken models | **Qwen3-TTS** cannot run on any device (CPU/GPU/NPU) — fails at service startup due to a `qwen-tts`/`transformers` version conflict. **SpeechT5** has no working PyTorch runtime (`openvino` only). Do not recommend deploying either gap as if it works. |
 | Health check | `GET /health` → `{"status": "ok"}` |
+| Metrics | `GET /metrics` (Prometheus text, `tts_*` series, defined in `utils/metrics.py`); with `TEXT_TO_SPEECH_WORKERS` > 1 set `PROMETHEUS_MULTIPROC_DIR` to an empty writable directory (e.g. `tmpfs`) |
 
 ## Reference Lookup
 
@@ -77,7 +78,7 @@ text-to-speech/
 ├── api/
 │   ├── openai_endpoints.py     ← POST /v1/audio/speech
 │   ├── streaming_endpoints.py  ← POST /v1/audio/speech/stream (SSE, phrase-level)
-│   └── custom_endpoints.py     ← /health, /v1/audio/voices, /v1/model-info, /v1/performance
+│   └── custom_endpoints.py     ← /health, /v1/audio/voices, /v1/model-info, /v1/performance, /metrics
 ├── pipeline.py                 ← orchestrates model load/warmup, speaker resolution, synthesis
 ├── components/
 │   ├── tts/

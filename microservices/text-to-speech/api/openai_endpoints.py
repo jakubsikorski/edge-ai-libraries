@@ -11,6 +11,7 @@ from dto.speech_dto import SpeechRequest
 from pipeline import Pipeline
 from utils.config_loader import config
 from utils.device_validation import resolve_tts_device
+from utils.metrics import SpeechRequestMetrics, audio_duration_seconds, queue_wait_from
 from utils.session_manager import generate_session_id
 
 
@@ -22,7 +23,19 @@ logger = logging.getLogger(__name__)
 def generate_speech(request: SpeechRequest):
     # request.model is accepted for OpenAI API compatibility but the loaded model
     # is always the one defined in config; it cannot be switched via the request.
+    # Metrics cover the whole request, including WAV/base64 encoding; failures
+    # that escape to the app's 500 handler are counted as errors.
+    request_metrics = SpeechRequestMetrics()
+    try:
+        return _generate_speech(request, request_metrics)
+    except Exception:
+        request_metrics.error()
+        raise
+    finally:
+        request_metrics.close()
 
+
+def _generate_speech(request: SpeechRequest, request_metrics: SpeechRequestMetrics):
     try:
         request.validate_for_service()
         device = resolve_tts_device(
@@ -30,6 +43,8 @@ def generate_speech(request: SpeechRequest):
             config.models.tts.name,
             request.device or config.models.tts.device,
         )
+        request_metrics.set_device(device)
+        request_metrics.begin()
         pipeline = Pipeline(session_id=generate_session_id(), device=device)
         result = pipeline.synthesize(
             text=request.input,
@@ -44,9 +59,11 @@ def generate_speech(request: SpeechRequest):
         # message is needed to tell "bad request" apart from "our validation
         # is wrong" after the fact.
         logger.warning("Speech synthesis rejected input: %s", exc)
+        request_metrics.reject()
         return openai_error_response(400, str(exc), code="invalid_request")
     except RuntimeError as exc:
         logger.exception("Speech synthesis runtime failure")
+        request_metrics.error()
         return openai_error_response(
             503,
             "Speech synthesis is temporarily unavailable",
@@ -55,6 +72,7 @@ def generate_speech(request: SpeechRequest):
         )
     except Exception as exc:
         logger.exception("Unexpected speech synthesis failure")
+        request_metrics.error()
         return openai_error_response(
             500,
             "Speech synthesis failed",
@@ -67,7 +85,7 @@ def generate_speech(request: SpeechRequest):
     payload = audio_bytes.getvalue()
 
     if request.response_format == "json":
-        return JSONResponse(
+        response = JSONResponse(
             content={
                 "session_id": result["session_id"],
                 "model": result["model"],
@@ -80,12 +98,18 @@ def generate_speech(request: SpeechRequest):
             },
             status_code=status.HTTP_200_OK,
         )
+    else:
+        response = Response(
+            content=payload,
+            media_type="audio/wav",
+            headers={
+                "X-Session-ID": result["session_id"],
+                "Content-Disposition": 'inline; filename="speech.wav"',
+            },
+        )
 
-    return Response(
-        content=payload,
-        media_type="audio/wav",
-        headers={
-            "X-Session-ID": result["session_id"],
-            "Content-Disposition": 'inline; filename="speech.wav"',
-        },
+    request_metrics.ok(
+        audio_duration_seconds(result["audio"], result["sampling_rate"]),
+        queue_wait_from(result),
     )
+    return response

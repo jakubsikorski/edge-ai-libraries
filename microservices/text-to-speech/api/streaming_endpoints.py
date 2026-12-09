@@ -18,6 +18,7 @@ from dto.speech_dto import SpeechRequest
 from pipeline import Pipeline
 from utils.config_loader import config
 from utils.device_validation import resolve_tts_device
+from utils.metrics import SpeechRequestMetrics, audio_duration_seconds, queue_wait_from
 from utils.session_manager import generate_session_id
 
 
@@ -33,6 +34,7 @@ def _wav_bytes(audio, sampling_rate: int) -> bytes:
 
 @router.post("/v1/audio/speech/stream")
 def stream_speech(request: SpeechRequest):
+    request_metrics = SpeechRequestMetrics()
     try:
         request.validate_for_service()
         device = resolve_tts_device(
@@ -41,14 +43,27 @@ def stream_speech(request: SpeechRequest):
             request.device or config.models.tts.device,
         )
     except ValueError as exc:
+        # Caller-input rejection before streaming starts: not counted.
         return openai_error_response(400, str(exc), code="invalid_request")
+    except Exception:
+        # Escapes to the app's 500 handler, as before; counted as an error.
+        request_metrics.error()
+        raise
+    request_metrics.set_device(device)
 
     session_id = generate_session_id()
 
     def event_stream():
+        # Metrics live inside the generator so a response that is never
+        # iterated cannot leak the in-flight gauge. Outcomes are recorded
+        # before the corresponding yield; a client disconnect (GeneratorExit
+        # at a yield) leaves the request uncounted.
+        request_metrics.begin()
+        emitted = 0
         try:
             pipeline = Pipeline(session_id=session_id, device=device)
-            emitted = 0
+            audio_duration_s = 0.0
+            queue_wait_s = None
             for chunk in pipeline.synthesize_stream(
                 text=request.input,
                 language=request.language,
@@ -64,16 +79,36 @@ def stream_speech(request: SpeechRequest):
                     "language": chunk["language"],
                     "audio_base64": base64.b64encode(_wav_bytes(chunk["audio"], chunk["sampling_rate"])).decode("ascii"),
                 }
+                event = f"data: {json.dumps(payload)}\n\n"
+                audio_duration_s += audio_duration_seconds(chunk["audio"], chunk["sampling_rate"])
+                chunk_wait = queue_wait_from(chunk)
+                if chunk_wait is not None:
+                    queue_wait_s = (queue_wait_s or 0.0) + chunk_wait
+                request_metrics.first_audio()
                 emitted += 1
-                yield f"data: {json.dumps(payload)}\n\n"
+                yield event
             if emitted == 0:
+                # Nothing to speak: a caller-input rejection, not counted.
+                request_metrics.reject()
                 yield f"data: {json.dumps({'error': 'Input text contains no pronounceable characters'})}\n\n"
+            else:
+                request_metrics.ok(audio_duration_s, queue_wait_s)
             yield "data: [DONE]\n\n"
         except ValueError as exc:
+            # Before any audio: the same input rejection /v1/audio/speech
+            # answers with HTTP 400, so it is not counted. After audio has
+            # been sent it is a failed stream.
+            if emitted == 0:
+                request_metrics.reject()
+            else:
+                request_metrics.error()
             yield f"data: {json.dumps({'error': str(exc)})}\n\n"
         except Exception:
             logger.exception("Streaming speech synthesis failed")
+            request_metrics.error()
             yield f"data: {json.dumps({'error': 'Speech synthesis failed'})}\n\n"
+        finally:
+            request_metrics.close()
 
     return StreamingResponse(
         event_stream(),

@@ -58,6 +58,7 @@ deployed model.
 | Lower time-to-first-audio | `POST /v1/audio/speech/stream` | SSE: one `data: {...}` event per synthesized phrase, each with its own `audio_base64`, terminated by `data: [DONE]` |
 | Discover voices/model | `GET /v1/audio/voices` | JSON: model, runtime, speakers, languages |
 | Model + latency introspection | `GET /v1/model-info`, `GET /v1/performance` | JSON: model metadata / latency stats |
+| Prometheus metrics | `GET /metrics` | Prometheus text: time to first audio, generate time, RTF, requests by outcome, in-flight |
 | Liveness | `GET /health` | `{"status": "ok"}` |
 
 Default base URL: `http://127.0.0.1:8011`.
