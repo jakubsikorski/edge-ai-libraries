@@ -29,8 +29,12 @@ from __future__ import annotations
 import logging
 import math
 import threading
+from bisect import bisect_left
+from itertools import accumulate
 
 from prometheus_client import REGISTRY, Counter, Gauge, Histogram, disable_created_metrics
+from prometheus_client.core import HistogramMetricFamily
+from prometheus_client.utils import floatToGoString
 
 logger = logging.getLogger(__name__)
 
@@ -67,20 +71,55 @@ def _register(factory, name: str, *args, **kwargs):
         return existing
 
 
-INFERENCE_SECONDS = _register(
-    Histogram,
-    "audio_analyzer_inference_seconds",
-    "ASR model time for one transcription request, summed over its audio chunks.",
-    LABELS,
-    buckets=INFERENCE_BUCKETS,
-)
-AUDIO_DURATION_SECONDS = _register(
-    Histogram,
-    "audio_analyzer_audio_duration_seconds",
-    "Decoded audio duration of one transcription request (samples / sample rate), summed over its chunks.",
-    LABELS,
-    buckets=AUDIO_BUCKETS,
-)
+def _updated_histogram(bounds, value, current):
+    total = (current[0] if current else 0.0) + value
+    if not math.isfinite(total):
+        raise ValueError("Non-finite ASR histogram sum")
+    counts = list(current[1]) if current else [0] * (len(bounds) + 1)
+    counts[bisect_left(bounds, value)] += 1
+    return total, tuple(counts)
+
+
+class _PairedDurations:
+    """Publish inference and audio histograms from one snapshot of matching requests."""
+
+    def __init__(self, inference_name):
+        self._families = (
+            (inference_name, "ASR model time for one transcription request, summed over its audio chunks.",
+             INFERENCE_BUCKETS),
+            ("audio_analyzer_audio_duration_seconds",
+             "Decoded audio duration of one request in seconds, summed over its chunks.", AUDIO_BUCKETS),
+        )
+        self._rows = {}
+        self._lock = threading.Lock()
+        REGISTRY.register(self)
+
+    def observe(self, labels, inference, audio):
+        key = tuple(labels[name] for name in LABELS)
+        with self._lock:
+            previous_inference, previous_audio = self._rows.get(key, (None, None))
+            self._rows[key] = (
+                _updated_histogram(INFERENCE_BUCKETS, inference, previous_inference),
+                _updated_histogram(AUDIO_BUCKETS, audio, previous_audio),
+            )
+
+    def describe(self):
+        for name, help_text, _ in self._families:
+            yield HistogramMetricFamily(name, help_text, labels=LABELS)
+
+    def collect(self):
+        with self._lock:
+            rows = tuple(self._rows.items())
+        for index, (name, help_text, bounds) in enumerate(self._families):
+            family = HistogramMetricFamily(name, help_text, labels=LABELS)
+            bucket_labels = [floatToGoString(bound) for bound in (*bounds, math.inf)]
+            for labels, pair in rows:
+                total, counts = pair[index]
+                family.add_metric(labels, list(zip(bucket_labels, accumulate(counts))), total)
+            yield family
+
+
+DURATIONS = _register(_PairedDurations, "audio_analyzer_inference_seconds")
 QUEUE_WAIT_SECONDS = _register(
     Histogram,
     "audio_analyzer_queue_wait_seconds",
@@ -292,17 +331,20 @@ class TranscriptionMetrics:
                 return
             self._finished = True
             gauge = self._gauge
-        try:
-            if gauge is not None:
+        if gauge is not None:
+            try:
                 gauge.dec()
-            if outcome not in OUTCOMES:
-                return
+            except Exception:  # noqa: BLE001
+                logger.warning("Could not release in-flight metric", exc_info=True)
+        if outcome not in OUTCOMES:
+            return
+        try:
             initialise_labels(self.labels)
             REQUESTS_TOTAL.labels(**self.labels, outcome=outcome).inc()
-            if outcome == OUTCOME_OK:
-                self._observe()
         except Exception:  # noqa: BLE001
-            logger.warning("Could not record transcription metrics", exc_info=True)
+            logger.warning("Could not record transcription outcome", exc_info=True)
+        if outcome == OUTCOME_OK:
+            self._observe()
 
     def _observe(self) -> None:
         stats = self.stats
@@ -317,10 +359,15 @@ class TranscriptionMetrics:
             inference = stats.inference_s
             audio = stats.audio_duration_s
             queue_wait = stats.queue_wait_s if stats._queue_chunks == stats.chunks else None
-        INFERENCE_SECONDS.labels(**self.labels).observe(inference)
-        AUDIO_DURATION_SECONDS.labels(**self.labels).observe(audio)
+        try:
+            DURATIONS.observe(self.labels, inference, audio)
+        except Exception:  # noqa: BLE001
+            logger.warning("Could not record paired ASR durations", exc_info=True)
         if queue_wait is not None:
-            QUEUE_WAIT_SECONDS.labels(**self.labels).observe(queue_wait)
+            try:
+                QUEUE_WAIT_SECONDS.labels(**self.labels).observe(queue_wait)
+            except Exception:  # noqa: BLE001
+                logger.warning("Could not record ASR queue wait", exc_info=True)
 
 
 initialise_default_labels()

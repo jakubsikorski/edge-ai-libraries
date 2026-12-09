@@ -1,10 +1,13 @@
 import json
 import logging
 import os
+import threading
 from types import SimpleNamespace
 
+import anyio
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from dto.audiosource import AudioSource
 from dto.transcription_dto import validate_transcription_options
@@ -22,6 +25,34 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 _SSE_DONE = "data: [DONE]\n\n"
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    def __init__(self, events, **kwargs):
+        self._events = events
+        self._iteration_lock = threading.Lock()
+        super().__init__(self._iterate(), **kwargs)
+
+    def _iterate(self):
+        while True:
+            with self._iteration_lock:
+                try:
+                    event = next(self._events)
+                except StopIteration:
+                    return
+            yield event
+
+    def _close_events(self):
+        with self._iteration_lock:
+            self._events.close()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette does not close its synchronous iterator on disconnect.
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(self._close_events)
 
 
 def _sse_transcription_events(
@@ -188,7 +219,7 @@ def transcribe_audio(
                     status_code=400,
                     detail=f"stream=true is not supported with response_format='{response_format}'",
                 )
-            response = StreamingResponse(
+            response = _ClosingStreamingResponse(
                 _sse_transcription_events(pipeline, filepath, language, request_metrics),
                 media_type="text/event-stream",
             )

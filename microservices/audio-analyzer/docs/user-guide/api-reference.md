@@ -59,7 +59,8 @@ example `CPU`, `GPU`, `NPU`), `precision` (configured `weight_format`, or
   so `timeout` stays `0`.
 - Histograms are observed only for `ok` requests. Service speed (RTFx) is
   `audio_analyzer_audio_duration_seconds_sum` divided by
-  `audio_analyzer_inference_seconds_sum`.
+  `audio_analyzer_inference_seconds_sum`. Both histograms are exported from
+  the same completed requests.
 - Inference time is the model call only: `generate()` for OpenVINO GenAI, the
   encoder and decoder for OpenVINO, and `transcribe()` (which includes file
   decoding) for `openai`. For `whispercpp` and `funasr` it is the whole

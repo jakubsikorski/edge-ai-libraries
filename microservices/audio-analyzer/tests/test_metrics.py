@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the Prometheus metrics on GET /metrics (utils/metrics.py)."""
+import asyncio
 import importlib
 import os
 import sys
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
+from starlette.requests import ClientDisconnect
 
 import main
 from api import openai_endpoints
@@ -320,6 +322,25 @@ class TranscriptionMetricsTests(unittest.TestCase):
             self.assertEqual(_post(client).status_code, 200)
             self.assertEqual(_post(client, stream="true").status_code, 200)
 
+    def test_audio_histogram_failure_leaves_the_pair_unchanged(self):
+        update = metrics._updated_histogram
+
+        def fail_audio(bounds, value, current):
+            if bounds == metrics.AUDIO_BUCKETS:
+                raise RuntimeError("audio histogram unavailable")
+            return update(bounds, value, current)
+
+        with (
+            _service() as client,
+            patch.object(metrics, "_updated_histogram", side_effect=fail_audio),
+        ):
+            self.assertEqual(_post(client).status_code, 200)
+
+        self.assertEqual(self._delta(), _zero_delta(
+            ok=1.0, audio_analyzer_queue_wait_seconds_count=1.0,
+            audio_analyzer_queue_wait_seconds_sum=0.3,
+        ))
+
     def test_device_label_is_resolved_device_uppercased(self):
         gpu_labels = _labels("GPU")
         before = _value("audio_analyzer_requests_total", {**gpu_labels, "outcome": "ok"})
@@ -368,13 +389,35 @@ class StreamLifecycleTests(unittest.TestCase):
         self.assertEqual(_delta(self.before, _snapshot(self.labels)), _zero_delta())
 
     def test_client_disconnect_counts_nothing_and_releases_the_gauge(self):
-        generator = self._generator()
-        next(generator)
-        self.assertEqual(_delta(self.before, _snapshot(self.labels))["in_flight"], 1.0)
+        async def disconnect(response, spec):
+            sent = asyncio.Event()
 
-        generator.close()  # what Starlette does when the client goes away
+            async def receive():
+                await sent.wait()
+                return {"type": "http.disconnect"}
 
-        self.assertEqual(_delta(self.before, _snapshot(self.labels)), _zero_delta())
+            async def send(message):
+                if message["type"] == "http.response.body":
+                    self.assertEqual(_delta(self.before, _snapshot(self.labels))["in_flight"], 1.0)
+                    sent.set()
+                    if spec == "2.4":
+                        raise OSError("client went away")
+                    await asyncio.Event().wait()
+
+            await asyncio.wait_for(
+                response({"type": "http", "asgi": {"spec_version": spec}}, receive, send), 3,
+            )
+
+        for spec in ("2.3", "2.4"):
+            with self.subTest(spec=spec):
+                response = openai_endpoints._ClosingStreamingResponse(self._generator())
+                if spec == "2.4":
+                    with self.assertRaises(ClientDisconnect):
+                        asyncio.run(disconnect(response, spec))
+                else:
+                    asyncio.run(disconnect(response, spec))
+                # Check while the response still owns the underlying generator.
+                self.assertEqual(_delta(self.before, _snapshot(self.labels)), _zero_delta())
 
     def test_finish_is_idempotent(self):
         tracker = metrics.TranscriptionMetrics(self.labels)
