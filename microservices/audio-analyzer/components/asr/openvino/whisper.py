@@ -68,13 +68,16 @@ class Whisper(BaseASR):
 
         # --- Load audio ---
         audio, sr = self._load_wav_mono_16k(audio_path)
+        audio_duration_s = (len(audio) / float(sr)) if sr else None
 
         # --- Whisper preprocessing ---
         audio = whisper.pad_or_trim(audio)
         audio = audio.astype(np.float32)
         mel = whisper.log_mel_spectrogram(audio).numpy()[None, :]
 
+        wait_start = time.perf_counter()
         with _TRANSCRIBE_LOCK:
+            infer_start = time.perf_counter()
             # --- Encoder ---
             encoder_output = self.encoder([mel])[0]
 
@@ -111,9 +114,17 @@ class Whisper(BaseASR):
 
                 if next_token == self.EOT:
                     break
+            infer_end = time.perf_counter()
 
         # --- Clean output ---
-        return self._clean_and_segment(tokens)
+        result = self._clean_and_segment(tokens)
+        # Per-call timings for the request metrics (utils/metrics.py).
+        result["timings"] = {
+            "inference_s": infer_end - infer_start,
+            "queue_wait_s": infer_start - wait_start,
+            "audio_duration_s": audio_duration_s,
+        }
+        return result
 
     def _clean_and_segment(self, tokens):
         segments = []

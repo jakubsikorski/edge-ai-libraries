@@ -38,8 +38,11 @@ class Whisper(BaseASR):
         gen_kwargs = {"return_timestamps": self.return_timestamps}
         if language:
             gen_kwargs["language"] = language if language.startswith("<|") else f"<|{language}|>"
+        wait_start = time.perf_counter()
         with _TRANSCRIBE_LOCK:
+            generate_start = time.perf_counter()
             result = self.model.generate(audio, **gen_kwargs)
+            generate_end = time.perf_counter()
         text = result.texts[0] if getattr(result, "texts", None) else ""
         segments = []
         if hasattr(result, "chunks") and result.chunks is not None:
@@ -61,7 +64,14 @@ class Whisper(BaseASR):
 
         return {
             "text": text,
-            "segments": segments
+            "segments": segments,
+            # Per-call timings for the request metrics (utils/metrics.py).
+            # ASRComponent removes this key before building its own output.
+            "timings": {
+                "inference_s": generate_end - generate_start,
+                "queue_wait_s": generate_start - wait_start,
+                "audio_duration_s": (len(audio) / float(sr)) if sr else None,
+            },
         }
    
    def _load_wav_mono_16k(self, path):

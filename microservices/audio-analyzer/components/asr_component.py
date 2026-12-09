@@ -193,9 +193,14 @@ class ASRComponent(PipelineComponent):
         raise ValueError(f"Unsupported ASR provider/model: {normalized_provider}/{normalized_model_name}")
 
     def __init__(self, session_id, provider="openai", model_name="whisper-small", device="CPU", temperature=0.0,
-                 speaker_scope_id=None, diarization: bool | None = None, pool: str = "final"):
+                 speaker_scope_id=None, diarization: bool | None = None, pool: str = "final",
+                 request_stats=None):
 
         self.session_id = session_id
+        # Per-request timing accumulator (utils.metrics.RequestStats), passed
+        # explicitly by Pipeline for counted requests only. None for warm-up,
+        # VSS, realtime and the custom stream endpoint, which are not recorded.
+        self.request_stats = request_stats
         # Which model-instance pool this component's calls use (see the
         # _models docstring above). Passed down explicitly from Pipeline;
         # never inferred from append_to_session.
@@ -354,7 +359,20 @@ class ASRComponent(PipelineComponent):
                     temperature=self.temperature,
                     language=language,
                 )
-                asr_latency.record((time.monotonic() - _t0) * 1000)
+                _wall_s = time.monotonic() - _t0
+                asr_latency.record(_wall_s * 1000)
+                # Backends may report their own timings (model, lock wait,
+                # decoded audio). Always remove them from the result; record
+                # them only for a counted request. Backends without timings
+                # fall back to wall time and the chunk's start/end.
+                _timings = transcription.pop("timings", None) if isinstance(transcription, dict) else None
+                if self.request_stats is not None:
+                    self.request_stats.add_chunk(
+                        _timings,
+                        _wall_s,
+                        chunk_data.get("start_time"),
+                        chunk_data.get("end_time"),
+                    )
 
                 ui_segments = []
                 transcribed_text = ""

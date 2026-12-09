@@ -3,7 +3,8 @@ setup_logger()
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
 from api.custom_endpoints import router as custom_router, vss_router
 from api.error_responses import build_openai_error, openai_error_response
 from api.openai_endpoints import router as openai_router
@@ -13,6 +14,7 @@ from utils.ensure_model import ensure_model
 from utils.model_download_client import provision_at_startup
 from utils.openvino_runtime_validation import validate_runtime_configuration
 from utils.preload_models import preload_models
+import utils.metrics  # noqa: F401 - registers the transcription metrics
 import logging
 import os
 import shutil
@@ -86,6 +88,12 @@ async def startup_event():
             exc,
         )
         raise
+
+
+@app.get("/metrics", include_in_schema=False)
+def prometheus_metrics():
+    """Prometheus text exposition of the transcription metrics (utils/metrics.py)."""
+    return Response(content=generate_latest(REGISTRY), media_type=CONTENT_TYPE_LATEST)
 
 
 app.include_router(openai_router)

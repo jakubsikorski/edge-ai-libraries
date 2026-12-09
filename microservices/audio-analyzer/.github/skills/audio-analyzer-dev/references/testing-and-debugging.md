@@ -178,6 +178,21 @@ before escalating to GPU/NPU troubleshooting) rather than relying on
 wall-clock timing from the client side, which also includes upload and
 network time.
 
+### `GET /metrics`
+
+Prometheus series for `POST /v1/audio/transcriptions` (per-request inference
+time, decoded audio duration, lock wait, outcomes, in-flight). Unlike
+`/v1/performance`, valid observations from successful requests accumulate
+across calls. Send a successful transcription, then scrape the service at
+its deployed port; no collector is required:
+
+```bash
+curl --noproxy '*' -fsS http://127.0.0.1:8010/metrics | grep '^audio_analyzer_'
+```
+
+Series and counting rules are in `docs/user-guide/api-reference.md`; tests
+are in `tests/test_metrics.py`.
+
 ---
 
 ## Diagnosing Startup Failures

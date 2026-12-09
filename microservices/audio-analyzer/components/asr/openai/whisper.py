@@ -1,5 +1,6 @@
 from components.asr.base_asr import BaseASR
 import threading
+import time
 import whisper
 import logging
 from utils.config_loader import config
@@ -156,7 +157,9 @@ class Whisper(BaseASR):
         # Both layers read from the same config values so the behaviour is
         # consistent; the double-pass only affects segments whisper would have
         # kept but our stricter multi-signal check rejects.
+        wait_start = time.perf_counter()
         with _TRANSCRIBE_LOCK:
+            transcribe_start = time.perf_counter()
             result = self.model.transcribe(
                 audio_path,
                 temperature=temperature,
@@ -180,6 +183,7 @@ class Whisper(BaseASR):
 
                 verbose=False,
             )
+            transcribe_end = time.perf_counter()
 
         kept_segments: List[Dict[str, Any]] = []
         dropped = 0
@@ -224,5 +228,14 @@ class Whisper(BaseASR):
                 "segments_total": len(result.get("segments", [])),
                 "segments_kept": len(kept_segments),
                 "segments_dropped": dropped,
+            },
+            # Per-call timings for the request metrics (utils/metrics.py).
+            # model.transcribe() decodes the file itself, so its time includes
+            # audio decoding; the audio duration is not reported here and
+            # ASRComponent falls back to the chunk's start/end times.
+            "timings": {
+                "inference_s": transcribe_end - transcribe_start,
+                "queue_wait_s": transcribe_start - wait_start,
+                "audio_duration_s": None,
             },
         }

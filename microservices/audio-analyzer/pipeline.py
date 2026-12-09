@@ -30,7 +30,7 @@ class Pipeline:
 
     def __init__(self, session_id=None, temperature=None, append_to_session: bool = False, speaker_scope_id=None,
                  diarization: bool | None = None, device: str | None = None, pool: str = POOL_FINAL,
-                 persist: bool = True):
+                 persist: bool = True, request_stats=None):
         """Build a transcription pipeline.
 
         Args:
@@ -49,6 +49,9 @@ class Pipeline:
             persist: Write the result to the session's state files. False makes
                 a final-pool call a pure decode, like a preview-pool call; the
                 caller then persists it with :meth:`append_precomputed`.
+            request_stats: Per-request timing accumulator
+                (``utils.metrics.RequestStats``) for a counted request; passed
+                on to the ASR component. ``None`` records nothing.
         """
         logger.info("pipeline initialized")
         self.session_id = session_id or generate_session_id()
@@ -72,6 +75,7 @@ class Pipeline:
             speaker_scope_id=speaker_scope_id,
             diarization=diarization,
             pool=pool,
+            request_stats=request_stats,
         )
         self.sentiment_component = None
         if SENTIMENT_ENABLED:

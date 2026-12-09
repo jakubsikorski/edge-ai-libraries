@@ -20,6 +20,57 @@ Response:
 
 Returns detected ALSA capture devices in `hw:<card>,<device>` format.
 
+## `GET /metrics`
+
+Returns Prometheus text from the service itself. Scrape it directly or point
+an optional collector such as Prometheus or Telegraf at the same URL. Startup
+and transcription require no Metrics Manager, collector configuration, or
+connection to a collector. If an older image does not expose this endpoint,
+keep using the inference API and treat the metrics as unavailable.
+
+```bash
+curl --noproxy '*' -fsS http://127.0.0.1:8010/metrics
+```
+
+Use the port mapped by your deployment if it differs from the default. Send
+one successful request before scraping for timing samples. Only
+`POST /v1/audio/transcriptions` is measured, with and without `stream=true`.
+VSS routes, `POST /v1/audio/transcriptions/stream`, `WS /v1/realtime` and the
+startup warm-up are not counted.
+
+| Series                                  | Type      | Meaning                                                                             |
+| --------------------------------------- | --------- | ----------------------------------------------------------------------------------- |
+| `audio_analyzer_inference_seconds`      | histogram | ASR model time for one request, summed over its audio chunks                        |
+| `audio_analyzer_audio_duration_seconds` | histogram | Decoded audio length of one request (samples ÷ sample rate), summed over its chunks |
+| `audio_analyzer_queue_wait_seconds`     | histogram | Time one request waited for the ASR backend lock, summed over its chunks            |
+| `audio_analyzer_requests_total`         | counter   | Requests by `outcome`: `ok`, `error`, `timeout`                                     |
+| `audio_analyzer_requests_in_flight`     | gauge     | Requests being transcribed now                                                      |
+
+Labels: `model` (configured ASR model), `device` (resolved ASR device, for
+example `CPU`, `GPU`, `NPU`), `precision` (configured `weight_format`, or
+`default`), and `outcome` on the counter only.
+
+- Each request is counted once. Rejected requests (`4xx`, including `422`) are
+  not counted. Server failures, including a stream that fails after HTTP 200,
+  count as `error`. A transcript with no speech counts as `ok`. A client that
+  disconnects before a stream finishes is not counted; a disconnect while the
+  final `[DONE]` frame is written counts as `ok`, since the full transcript was
+  already sent. No timeout is enforced,
+  so `timeout` stays `0`.
+- Histograms are observed only for `ok` requests. Service speed (RTFx) is
+  `audio_analyzer_audio_duration_seconds_sum` divided by
+  `audio_analyzer_inference_seconds_sum`.
+- Inference time is the model call only: `generate()` for OpenVINO GenAI, the
+  encoder and decoder for OpenVINO, and `transcribe()` (which includes file
+  decoding) for `openai`. For `whispercpp` and `funasr` it is the whole
+  backend call.
+- Audio duration is the decoded sample count for OpenVINO and OpenVINO GenAI.
+  For `openai`, `whispercpp` and `funasr` it is the chunk length.
+- `audio_analyzer_queue_wait_seconds` exists only for providers with a
+  transcribe lock (`openvino`, `openai`).
+- Values are cumulative since the process started.
+- `GET /v1/performance` is unchanged and still reports only the last ASR call.
+
 ## `POST /v1/audio/transcriptions`
 
 OpenAI-compatible transcription endpoint that returns a single response.
