@@ -5,7 +5,8 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.responses import StreamingResponse, JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from http import HTTPStatus
 from pydantic import BaseModel
 from typing import Annotated
@@ -23,6 +24,7 @@ from .chain import (
     check_prompt_fits,
 )
 from .document import validate_document, save_document
+from . import metrics
 from .openvino_xpu import PromptTooLongError
 
 app = FastAPI(title="Chat Question and Answer Core", root_path="/v1/chatqna")
@@ -90,6 +92,20 @@ async def get_llm_model():
     llm_model = config.LLM_MODEL_ID
 
     return {"status": "Success", "llm_model": llm_model}
+
+
+@app.get("/metrics", tags=["Metrics API"], summary="Get Prometheus metrics")
+async def get_metrics():
+    """
+    Returns the service metrics in the Prometheus text format: time to first token,
+    queue wait, decode tokens per second, request duration, requests by outcome and
+    requests in flight (see the API reference).
+
+    Returns:
+        Response: Prometheus text exposition.
+    """
+
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.get(
@@ -311,6 +327,10 @@ async def query_chat(request: ChatRequest):
         return StreamingResponse(
             process_query(rag_chain, request.input), media_type="text/event-stream"
         )
+
+
+# Counts each /chat request once: outcome, duration to the last byte, in-flight gauge.
+metrics.instrument_route(app, "/chat")
 
 
 if __name__ == "__main__":
