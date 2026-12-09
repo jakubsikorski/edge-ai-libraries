@@ -299,14 +299,19 @@ class StreamEndpointMetricsTests(unittest.TestCase):
         self.assertEqual(delta["in_flight"], 0)
 
     def test_stream_encoding_failure_counts_error(self):
-        with _Patched(self) as app:
-            app.stream.return_value.synthesize_stream.return_value = [{**_chunk(0), "audio": "not audio"}]
-            before = _Snapshot()
-            response = app.client.post("/v1/audio/speech/stream", json={"input": "hello"})
-        self.assertEqual(response.status_code, 200)
-        delta = before.delta()
-        self.assertEqual(delta["error"], 1)
-        self.assertEqual(delta["ttfa_count"], 0)
+        for error in (ValueError("invalid WAV data"), IndexError("invalid sample shape")):
+            with self.subTest(error=error), _Patched(self) as app:
+                app.stream.return_value.synthesize_stream.return_value = [_chunk(0)]
+                before = _Snapshot()
+                with patch("api.streaming_endpoints._wav_bytes", side_effect=error):
+                    response = app.client.post("/v1/audio/speech/stream", json={"input": "hello"})
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("Speech synthesis failed", response.text)
+                delta = before.delta()
+                self.assertEqual(delta["error"], 1)
+                self.assertEqual(delta["ok"], 0)
+                self.assertEqual(delta["ttfa_count"], 0)
+                self.assertEqual(delta["in_flight"], 0)
 
     def test_stream_input_rejections_are_not_counted(self):
         cases = {

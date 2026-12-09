@@ -101,16 +101,19 @@ def stream_speech(request: SpeechRequest):
                 speaker=request.voice,
                 instructions=request.instructions,
             ):
-                payload = {
-                    "index": chunk["index"],
-                    "session_id": session_id,
-                    "sampling_rate": chunk["sampling_rate"],
-                    "duration": chunk["duration"],
-                    "voice": chunk["speaker"],
-                    "language": chunk["language"],
-                    "audio_base64": base64.b64encode(_wav_bytes(chunk["audio"], chunk["sampling_rate"])).decode("ascii"),
-                }
-                event = f"data: {json.dumps(payload)}\n\n"
+                try:
+                    payload = {
+                        "index": chunk["index"],
+                        "session_id": session_id,
+                        "sampling_rate": chunk["sampling_rate"],
+                        "duration": chunk["duration"],
+                        "voice": chunk["speaker"],
+                        "language": chunk["language"],
+                        "audio_base64": base64.b64encode(_wav_bytes(chunk["audio"], chunk["sampling_rate"])).decode("ascii"),
+                    }
+                    event = f"data: {json.dumps(payload)}\n\n"
+                except ValueError as exc:
+                    raise RuntimeError("Could not encode synthesized audio") from exc
                 audio_duration_s += audio_duration_seconds(chunk["audio"], chunk["sampling_rate"])
                 chunk_wait = queue_wait_from(chunk)
                 if chunk_wait is not None:
