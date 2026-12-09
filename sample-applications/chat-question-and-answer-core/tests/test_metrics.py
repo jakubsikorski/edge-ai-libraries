@@ -3,6 +3,9 @@
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import types
@@ -483,7 +486,7 @@ class FakeTTFT:
 
 class FakePerfMetrics:
     raw_metrics = types.SimpleNamespace(
-        m_new_token_times=[1_000_000, 1_100_000, 1_200_000, 1_300_000, 1_400_000]
+        m_new_token_times=[1_000.0, 1_100.0, 1_200.0, 1_300.0, 1_400.0]
     )
 
     def get_ttft(self):
@@ -919,6 +922,78 @@ async def test_wrapper_observes_disconnect_from_receive(fail):
     else:
         await ChatRequestMetrics(inner)({"type": "http"}, receive, send)
     assert snap.changed() == {}
+
+
+async def test_wrapper_observes_disconnect_during_json_inference(mocker, config):
+    from app import server
+
+    pending = asyncio.Queue()
+    pending.put_nowait({"type": "http.request", "body": b'{"input": "Q?",', "more_body": True})
+    pending.put_nowait({"type": "http.request", "body": b'"stream": false}', "more_body": False})
+    started = threading.Event()
+    resume = threading.Event()
+    disconnected = asyncio.Event()
+
+    def invoke(query):
+        assert query == "Q?"
+        started.set()
+        assert resume.wait(timeout=5)
+        return "answer"
+
+    async def receive():
+        message = await pending.get()
+        if message["type"] == "http.disconnect":
+            disconnected.set()
+        return message
+
+    async def silent_send(message):
+        # Uvicorn may silently drop writes after disconnect.
+        assert disconnected.is_set()
+
+    mocker.patch.object(config, "RETURN_SOURCES", False)
+    mocker.patch.object(server, "check_prompt_fits")
+    mocker.patch.object(server, "get_retriever")
+    mocker.patch.object(server, "build_chain", return_value=types.SimpleNamespace(invoke=invoke))
+    snap = Snapshot()
+    request = asyncio.create_task(server.app(_chat_scope(), receive, silent_send))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        pending.put_nowait({"type": "http.disconnect"})
+        await asyncio.wait_for(disconnected.wait(), timeout=3)
+    finally:
+        resume.set()
+        await asyncio.wait_for(request, timeout=5)
+    assert snap.changed() == {}
+
+
+def test_unusable_prometheus_directory_does_not_prevent_startup(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-c", """
+from types import SimpleNamespace
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+from app import server
+
+with (
+    TestClient(server.app) as client,
+    patch.object(server.config, "RETURN_SOURCES", False),
+    patch.object(server, "check_prompt_fits"),
+    patch.object(server, "get_retriever"),
+    patch.object(server, "build_chain", return_value=SimpleNamespace(invoke=lambda _: "answer")),
+):
+    assert client.get("/health").status_code == 200
+    assert client.get("/metrics").status_code == 503
+    response = client.post("/chat", json={"input": "question", "stream": False})
+    assert response.status_code == 200
+    assert response.json()["metadata"] == "answer"
+"""],
+        env={**os.environ, "PROMETHEUS_MULTIPROC_DIR": str(tmp_path / "missing")},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_genai_does_not_mix_text_timestamps_with_perf_metrics():

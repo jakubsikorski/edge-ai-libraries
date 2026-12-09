@@ -14,6 +14,7 @@ Prometheus metrics of the chat service, served on `GET /metrics`.
   timers. Recording never raises into inference.
 """
 
+import asyncio
 import math
 import threading
 import time
@@ -103,17 +104,28 @@ OUTPUT_TOKENS = Counter(
     _LABELS,
 )
 
-# Children are created up front so that every series is listed from the start.
-for _metric in (
-    TTFT_SECONDS, QUEUE_WAIT_SECONDS, DECODE_TOKENS_PER_SECOND, REQUEST_SECONDS,
-    REQUESTS_IN_FLIGHT, RETRIEVAL_SECONDS, RERANK_SECONDS, INPUT_TOKENS, OUTPUT_TOKENS,
-):
-    _metric.labels(**LABEL_VALUES)
-for _outcome in OUTCOMES:
-    REQUESTS_TOTAL.labels(**LABEL_VALUES, outcome=_outcome)
+def _initialize() -> bool:
+    # A misconfigured Prometheus backing store must not stop application import.
+    try:
+        for metric in (
+            TTFT_SECONDS, QUEUE_WAIT_SECONDS, DECODE_TOKENS_PER_SECOND, REQUEST_SECONDS,
+            REQUESTS_IN_FLIGHT, RETRIEVAL_SECONDS, RERANK_SECONDS, INPUT_TOKENS, OUTPUT_TOKENS,
+        ):
+            metric.labels(**LABEL_VALUES)
+        for outcome in OUTCOMES:
+            REQUESTS_TOTAL.labels(**LABEL_VALUES, outcome=outcome)
+    except Exception:
+        logger.warning("Prometheus metrics are unavailable", exc_info=True)
+        return False
+    return True
+
+
+AVAILABLE = _initialize()
 
 
 def _safe(func, *args) -> None:
+    if not AVAILABLE:
+        return
     try:
         func(*args)
     except Exception:  # Metrics must never break inference.
@@ -139,7 +151,7 @@ _recorder_slots = threading.BoundedSemaphore(64)
 def record_later(func: Callable[[], None]) -> None:
     """Runs `func` (a metrics recording) on the metrics thread, without waiting for it."""
 
-    if not _recorder_slots.acquire(blocking=False):
+    if not AVAILABLE or not _recorder_slots.acquire(blocking=False):
         return
     try:
         future = _recorder.submit(_safe, func)
@@ -216,11 +228,11 @@ class GenerationStats:
         except Exception:
             logger.debug("OpenVINO GenAI perf metrics unavailable.")
         try:
-            # GenAI timestamps use microseconds and their own clock. Text callbacks may
+            # The GenAI Python binding exposes milliseconds. Text callbacks may
             # buffer multiple tokens, so they cannot delimit the decode interval.
             times = perf.raw_metrics.m_new_token_times
             if len(times) >= 2:
-                self.decode_seconds = (float(times[-1]) - float(times[0])) / 1_000_000.0
+                self.decode_seconds = (float(times[-1]) - float(times[0])) / 1_000.0
         except (AttributeError, TypeError, ValueError, IndexError):
             logger.debug("OpenVINO GenAI token timestamps unavailable.")
 
@@ -354,18 +366,30 @@ class ChatRequestMetrics:
 
         started = time.perf_counter()
         state = {"status": None, "finished": None, "disconnected": False}
+        disconnect_probe = None
 
-        async def tracked_receive():
+        async def read_message():
             message = await receive()
             if message["type"] == "http.disconnect" and state["finished"] is None:
                 state["disconnected"] = True
+            return message
+
+        async def tracked_receive():
+            nonlocal disconnect_probe
+            if disconnect_probe is not None:
+                return await asyncio.shield(disconnect_probe)
+            message = await read_message()
+            if message["type"] == "http.request" and not message.get("more_body", False):
+                # After the final request chunk, there is only a disconnect to
+                # read. Share the read with SSE; JSON handlers never ask for it.
+                disconnect_probe = asyncio.create_task(read_message())
             return message
 
         async def tracked_send(message) -> None:
             try:
                 await send(message)
             except OSError:
-                # uvicorn with ASGI spec 2.4 raises on a send to a disconnected client.
+                # ASGI 2.4 servers may raise on sends to a disconnected client.
                 state["disconnected"] = True
                 raise
             if message["type"] == "http.response.start":
@@ -398,6 +422,11 @@ class ChatRequestMetrics:
         finally:
             if gauge is not None:
                 _safe(gauge.dec)
+            if disconnect_probe is not None:
+                disconnect_probe.cancel()
+                result, = await asyncio.gather(disconnect_probe, return_exceptions=True)
+                if isinstance(result, Exception):
+                    logger.debug("Chat disconnect monitoring failed", exc_info=result)
 
 
 def _is_disconnect(exc: BaseException) -> bool:
@@ -413,6 +442,8 @@ def _count(outcome: str) -> None:
 def instrument_route(app, path: str, method: str = "POST") -> None:
     """Wraps the ASGI app of the route `method path` with `ChatRequestMetrics`."""
 
+    if not AVAILABLE:
+        return
     for route in app.router.routes:
         if getattr(route, "path", None) == path and method in getattr(route, "methods", ()):
             route.app = ChatRequestMetrics(route.app)

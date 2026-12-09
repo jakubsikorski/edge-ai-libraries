@@ -18,6 +18,7 @@ from .chain import (
     delete_embedding_from_vectordb,
     get_retriever,
     build_chain,
+    invoke_chain,
     process_query,
     answer_with_sources,
     process_query_with_sources,
@@ -95,7 +96,7 @@ async def get_llm_model():
 
 
 @app.get("/metrics", tags=["Metrics API"], summary="Get Prometheus metrics")
-async def get_metrics():
+def get_metrics():
     """
     Returns the service metrics in the Prometheus text format: time to first token,
     queue wait, decode tokens per second, request duration, requests by outcome and
@@ -105,6 +106,8 @@ async def get_metrics():
         Response: Prometheus text exposition.
     """
 
+    if not metrics.AVAILABLE:
+        raise HTTPException(status_code=503, detail="Prometheus metrics are unavailable.")
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
@@ -316,7 +319,7 @@ async def query_chat(request: ChatRequest):
     rag_chain = build_chain(retriever)
 
     if request.stream == False:
-        response = rag_chain.invoke(request.input)
+        response = await run_in_threadpool(invoke_chain, rag_chain, request.input)
         et = time.perf_counter()
         logger.info(f"Time taken {et - st}")
 

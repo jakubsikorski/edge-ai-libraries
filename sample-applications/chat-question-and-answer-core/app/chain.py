@@ -131,6 +131,11 @@ def build_chain(retriever=None):
     return chain
 
 
+def invoke_chain(chain, query: str) -> str:
+    with _generation_lock:
+        return chain.invoke(query)
+
+
 def _timed_retrieve(retriever, query: str):
     """
     Runs `retriever` for the default `/chat` context, timing retrieval and reranking

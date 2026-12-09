@@ -323,8 +323,9 @@ Returns Prometheus text from the service itself. Scrape the backend directly
 on port `8888` within the deployment network or use the gateway's
 `/v1/chatqna/metrics` route. Metrics Manager and other collectors are
 optional; startup and chat inference do not depend on a collector or send it
-any requests. On an older image without `/metrics`, treat the metrics as
-unavailable and check health and inference separately.
+any requests. On an older image without `/metrics`, or if this endpoint
+returns `503` because metric storage was unavailable at startup, check
+health and inference separately.
 
 Examples (use the URL reachable from your client):
 
