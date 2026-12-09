@@ -101,9 +101,18 @@ per-request measurements for `POST /v1/audio/speech` and
 `POST /v1/audio/speech/stream`. Existing responses and `GET /v1/performance`
 are unchanged.
 
+The service exposes these metrics directly. A Prometheus or Telegraf
+collector can scrape them, but startup and synthesis require no Metrics
+Manager, collector configuration, or connection to a collector. If an older image
+does not expose `/metrics`, treat the metrics as unavailable, not as a
+synthesis failure.
+
 ```bash
-curl --noproxy '*' http://127.0.0.1:8011/metrics
+curl --noproxy '*' -fsS http://127.0.0.1:8011/metrics
 ```
+
+Use the port mapped by your deployment if it differs from the default.
+Send a successful speech request before checking for timing samples.
 
 | Series | Type | Meaning |
 | --- | --- | --- |
@@ -130,9 +139,14 @@ Counting rules:
   first audio sample.
 - Timers start when the endpoint handler runs, so request body parsing and
   any wait for a server worker thread are excluded. On the stream, generate
-  time includes the time spent sending earlier chunks to a slow client.
+  time stops when the final audio event is encoded, before sending that
+  event or completing the backend iterator. It includes the time spent
+  sending earlier chunks to a slow client.
 - A client that disconnects from the stream is counted neither `ok` nor
   `error`; time to first audio is still recorded if the first chunk was sent.
+  In-flight cleanup is deterministic on disconnect, including when sending
+  an SSE error event fails; an already-recorded service error remains an error.
+  Success is counted only after the final `[DONE]` event is sent.
 - Startup warm-up is not counted.
 - Latency buckets reach 300 s (a cold iGPU can take 40-75 s per new input
   shape); RTF buckets cover 0.025-100.
@@ -141,9 +155,11 @@ Multiple workers: with `TEXT_TO_SPEECH_WORKERS` greater than 1, set
 `PROMETHEUS_MULTIPROC_DIR` to an empty directory writable by the service user
 (for example a `tmpfs` mount) so `/metrics` aggregates all workers; the
 in-flight gauge is the sum over live workers (`livesum`; files of exited
-workers are dropped at scrape time). Empty the directory on every service
-start (a fresh `tmpfs` does this). Without the variable, each worker reports
-only its own requests and a warning is logged at startup.
+workers are dropped at scrape time). Set the variable before Python starts.
+Use a directory dedicated to this service instance, shared only by workers
+in the same PID namespace. Empty it on every service start (a fresh `tmpfs`
+does this). Without the variable, each worker reports only its own requests
+and a warning is logged at startup.
 
 ## Sessions
 

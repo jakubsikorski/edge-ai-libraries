@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -15,9 +16,11 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import anyio
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 from prometheus_client.parser import text_string_to_metric_families
+from starlette.requests import ClientDisconnect
 
 import main
 from api import streaming_endpoints
@@ -244,9 +247,12 @@ class SpeechEndpointMetricsTests(unittest.TestCase):
         with _Patched(self) as app, patch.object(metrics, "GENERATE") as broken:
             broken.labels.side_effect = RuntimeError("registry broken")
             app.speech.return_value.synthesize.return_value = _result(1.0)
+            before = _Snapshot()
             response = app.client.post("/v1/audio/speech", json={"input": "hello"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["content-type"], "audio/wav")
+        self.assertEqual(before.delta()["ok"], 1)
+        self.assertEqual(before.delta()["rtf_count"], 1)
 
 
 class StreamEndpointMetricsTests(unittest.TestCase):
@@ -337,7 +343,7 @@ class StreamEndpointMetricsTests(unittest.TestCase):
         patches = [
             patch("api.streaming_endpoints.resolve_tts_device", return_value="CPU"),
             patch("api.streaming_endpoints.Pipeline"),
-            patch("api.streaming_endpoints.StreamingResponse", side_effect=lambda content, **_kw: content),
+            patch("api.streaming_endpoints._ClosingStreamingResponse", side_effect=lambda content, **_kw: content),
         ]
         mocks = [p.start() for p in patches]
         for p in patches:
@@ -366,6 +372,169 @@ class StreamEndpointMetricsTests(unittest.TestCase):
         events.close()
         del events
         self.assertTrue(all(v == 0 for v in before.delta().values()))
+
+    def test_single_chunk_timing_stops_when_audio_is_encoded(self):
+        clock = SimpleNamespace(now=0.0)
+        with patch.object(metrics, "time", SimpleNamespace(perf_counter=lambda: clock.now)):
+            before = _Snapshot()
+            events = self._direct_stream([_chunk(0, seconds=2.0)])
+            clock.now = 1.0
+            next(events)
+            clock.now = 10.0  # Sending the final audio is not generation.
+            list(events)
+        delta = before.delta()
+        self.assertAlmostEqual(delta["ttfa_sum"], 1.0)
+        self.assertAlmostEqual(delta["generate_sum"], 1.0)
+        self.assertAlmostEqual(delta["rtf_sum"], 0.5)
+
+    def test_asgi_disconnect_closes_retained_response(self):
+        async def _run(spec_version, failure):
+            body_started = anyio.Event()
+
+            async def receive():
+                await body_started.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                if message["type"] == "http.response.body" and message.get("body"):
+                    body_started.set()
+                    if spec_version == "2.4":
+                        raise OSError("client disconnected")
+                    await anyio.sleep_forever()
+
+            with patch("api.streaming_endpoints.resolve_tts_device", return_value="CPU"), \
+                    patch("api.streaming_endpoints.Pipeline") as pipeline:
+                pipeline.return_value.synthesize_stream.return_value = iter([_chunk(0), _chunk(1)])
+                if failure:
+                    pipeline.return_value.synthesize_stream.side_effect = RuntimeError("device lost")
+                response = streaming_endpoints.stream_speech(SpeechRequest(input="hello"))
+                before = _Snapshot()
+                try:
+                    await response({"type": "http", "asgi": {"spec_version": spec_version}}, receive, send)
+                except ClientDisconnect:
+                    pass
+                # Keep the response alive: cleanup must not depend on garbage collection.
+                delta = before.delta()
+                try:
+                    self.assertEqual(delta["in_flight"], 0)
+                    self.assertEqual(delta["ok"], 0)
+                    self.assertEqual(delta["error"], int(failure))
+                    self.assertEqual(delta["generate_count"], 0)
+                finally:
+                    await response.body_iterator.aclose()
+
+        for spec_version in ("2.0", "2.4"):
+            for failure in (False, True):
+                with self.subTest(spec_version=spec_version, failure=failure):
+                    anyio.run(_run, spec_version, failure)
+
+    def test_task_cancel_during_synthesis_waits_for_worker_cleanup(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def _chunks(**_kwargs):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("test worker was not released")
+            yield _chunk(0)
+
+        async def _run():
+            async def receive():
+                await anyio.sleep_forever()
+
+            async def send(message):
+                pass
+
+            with patch("api.streaming_endpoints.resolve_tts_device", return_value="CPU"), \
+                    patch("api.streaming_endpoints.Pipeline") as pipeline:
+                pipeline.return_value.synthesize_stream.side_effect = _chunks
+                response = streaming_endpoints.stream_speech(SpeechRequest(input="hello"))
+                before = _Snapshot()
+                task = asyncio.create_task(
+                    response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+                )
+                try:
+                    self.assertTrue(await anyio.to_thread.run_sync(started.wait, 5))
+                    self.assertEqual(before.delta()["in_flight"], 1)
+                    task.cancel()
+                    asyncio.get_running_loop().call_later(0.05, release.set)
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    delta = before.delta()
+                    self.assertEqual(delta["in_flight"], 0)
+                    self.assertEqual(delta["ok"], 0)
+                    self.assertEqual(delta["error"], 0)
+                    self.assertEqual(delta["generate_count"], 0)
+                finally:
+                    release.set()
+                    await response.body_iterator.aclose()
+
+        anyio.run(_run)
+
+    def test_disconnect_sending_done_is_not_a_success(self):
+        async def _run():
+            async def receive():
+                await anyio.sleep_forever()
+
+            async def send(message):
+                if message.get("body") == b"data: [DONE]\n\n":
+                    raise OSError("client disconnected")
+
+            with patch("api.streaming_endpoints.resolve_tts_device", return_value="CPU"), \
+                    patch("api.streaming_endpoints.Pipeline") as pipeline:
+                pipeline.return_value.synthesize_stream.return_value = iter([_chunk(0)])
+                response = streaming_endpoints.stream_speech(SpeechRequest(input="hello"))
+                before = _Snapshot()
+                with self.assertRaises(ClientDisconnect):
+                    await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+                delta = before.delta()
+                self.assertEqual(delta["in_flight"], 0)
+                self.assertEqual(delta["ok"], 0)
+                self.assertEqual(delta["error"], 0)
+                self.assertEqual(delta["generate_count"], 0)
+                self.assertEqual(delta["ttfa_count"], 1)
+
+        anyio.run(_run)
+
+
+class RequestRecorderTests(unittest.TestCase):
+    def test_overlapping_requests_keep_their_own_timers_and_gauges(self):
+        clock = SimpleNamespace(now=0.0)
+        before = _Snapshot()
+        with patch.object(metrics, "time", SimpleNamespace(perf_counter=lambda: clock.now)):
+            first = metrics.SpeechRequestMetrics("CPU")
+            first.begin()
+            clock.now = 2.0
+            second = metrics.SpeechRequestMetrics("CPU")
+            second.begin()
+            self.assertEqual(before.delta()["in_flight"], 2)
+            clock.now = 3.0
+            second.ok(0.5)
+            second.close()
+            self.assertEqual(before.delta()["in_flight"], 1)
+            clock.now = 4.0
+            first.ok(2.0)
+            first.close()
+            first.ok(2.0)
+            first.error()
+            first.close()
+        delta = before.delta()
+        self.assertEqual(delta["ok"], 2)
+        self.assertEqual(delta["error"], 0)
+        self.assertEqual(delta["generate_count"], 2)
+        self.assertAlmostEqual(delta["generate_sum"], 5.0)
+        self.assertAlmostEqual(delta["rtf_sum"], 4.0)
+        self.assertEqual(delta["in_flight"], 0)
+
+    def test_nonfinite_or_invalid_backend_stats_do_not_poison_histograms(self):
+        for invalid in (float("nan"), float("inf"), -1.0, True, 10 ** 400):
+            with self.subTest(queue_wait_s=invalid):
+                self.assertIsNone(metrics.queue_wait_from({"queue_wait_s": invalid}))
+                before = _Snapshot()
+                request = metrics.SpeechRequestMetrics("CPU")
+                request.ok(float("inf"), invalid)
+                self.assertEqual(before.delta()["rtf_count"], 0)
+                self.assertEqual(before.delta()["queue_count"], 0)
 
 
 class WarmupAndExportTests(unittest.TestCase):
@@ -463,6 +632,50 @@ class MultiprocessDeadWorkerTests(unittest.TestCase):
             capture_output=True, text=True, timeout=120,
         )
         return proc
+
+    def test_live_workers_sum_in_flight(self):
+        worker_script = textwrap.dedent("""
+            import sys
+            from utils import metrics
+            request = metrics.SpeechRequestMetrics("CPU")
+            request.begin()
+            print("ready", flush=True)
+            sys.stdin.read(1)
+            request.close()
+        """)
+        with tempfile.TemporaryDirectory() as multiproc_dir, ExitStack() as stack:
+            for _ in range(2):
+                worker = subprocess.Popen(
+                    [sys.executable, "-c", worker_script],
+                    cwd=SERVICE_DIR, env={**os.environ, "PROMETHEUS_MULTIPROC_DIR": multiproc_dir},
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+
+                def _close_worker(worker=worker):
+                    try:
+                        worker.communicate(input="x", timeout=30)
+                    except subprocess.TimeoutExpired:
+                        worker.kill()
+                        worker.communicate(timeout=30)
+
+                stack.callback(_close_worker)
+                ready, _, _ = select.select([worker.stdout], [], [], 30)
+                self.assertTrue(ready, "worker did not initialise metrics")
+                self.assertEqual(worker.stdout.readline().strip(), "ready")
+
+            scrape = self._run(multiproc_dir, """
+                import sys
+                from utils import metrics
+                sys.stdout.write(metrics.render()[0].decode())
+            """)
+            self.assertEqual(scrape.returncode, 0, scrape.stderr)
+            values = [
+                sample.value
+                for family in text_string_to_metric_families(scrape.stdout)
+                for sample in family.samples
+                if sample.name == "tts_requests_in_flight" and sample.labels == metrics._labels("CPU")
+            ]
+            self.assertEqual(values, [2.0])
 
     def test_dead_worker_in_flight_is_dropped(self):
         with tempfile.TemporaryDirectory() as multiproc_dir:

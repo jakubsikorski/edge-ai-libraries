@@ -17,6 +17,7 @@ before the service starts; ``/metrics`` then aggregates all workers and the
 in-flight gauge reports the sum over live workers (``livesum``).
 """
 import logging
+import math
 import os
 import re
 import time
@@ -187,7 +188,7 @@ def audio_duration_seconds(audio, sampling_rate) -> float:
     """Duration from the raw samples (not the rounded ``duration`` field)."""
     try:
         rate = float(sampling_rate or 0)
-        return len(audio) / rate if rate > 0 else 0.0
+        return len(audio) / rate if math.isfinite(rate) and rate > 0 else 0.0
     except Exception:
         logger.warning("Failed to compute TTS audio duration for metrics", exc_info=True)
         return 0.0
@@ -207,6 +208,7 @@ class SpeechRequestMetrics:
         self.device = device or UNKNOWN_DEVICE
         self._in_flight_labels = None
         self._first_audio_seen = False
+        self._last_audio_elapsed_s = None
         self._finished = False
 
     def set_device(self, device: str | None) -> None:
@@ -224,32 +226,45 @@ class SpeechRequestMetrics:
         except Exception:
             logger.warning("Failed to update TTS in-flight gauge", exc_info=True)
 
-    def first_audio(self) -> None:
-        """Observe time to first audio once, when the first chunk is encoded."""
-        if self._first_audio_seen or self._finished:
+    def audio_ready(self) -> None:
+        """Timestamp each encoded chunk, observing first-audio latency once."""
+        if self._finished:
+            return
+        elapsed_s = time.perf_counter() - self.start
+        self._last_audio_elapsed_s = elapsed_s
+        if self._first_audio_seen:
             return
         self._first_audio_seen = True
         try:
-            TIME_TO_FIRST_AUDIO.labels(**_labels(self.device)).observe(time.perf_counter() - self.start)
+            TIME_TO_FIRST_AUDIO.labels(**_labels(self.device)).observe(elapsed_s)
         except Exception:
             logger.warning("Failed to record TTS time to first audio", exc_info=True)
+
+    @staticmethod
+    def _observe(histogram, labels, value):
+        try:
+            histogram.labels(**labels).observe(value)
+        except Exception:
+            logger.warning("Failed to record TTS histogram", exc_info=True)
 
     def ok(self, audio_duration_s: float, queue_wait_s: float | None = None) -> None:
         if self._finished:
             return
         self._finished = True
         try:
-            generate_s = time.perf_counter() - self.start
+            generate_s = self._last_audio_elapsed_s
+            if generate_s is None:
+                generate_s = time.perf_counter() - self.start
             labels = _labels(self.device)
             if not self._first_audio_seen:
                 # Single-chunk response: the first audio is the final audio.
                 self._first_audio_seen = True
-                TIME_TO_FIRST_AUDIO.labels(**labels).observe(generate_s)
-            GENERATE.labels(**labels).observe(generate_s)
-            if audio_duration_s and audio_duration_s > 0:
-                RTF.labels(**labels).observe(generate_s / audio_duration_s)
-            if isinstance(queue_wait_s, (int, float)) and not isinstance(queue_wait_s, bool) and queue_wait_s >= 0:
-                QUEUE_WAIT.labels(**labels).observe(float(queue_wait_s))
+                self._observe(TIME_TO_FIRST_AUDIO, labels, generate_s)
+            self._observe(GENERATE, labels, generate_s)
+            if math.isfinite(audio_duration_s) and audio_duration_s > 0:
+                self._observe(RTF, labels, generate_s / audio_duration_s)
+            if _valid_queue_wait(queue_wait_s):
+                self._observe(QUEUE_WAIT, labels, float(queue_wait_s))
             REQUESTS.labels(outcome="ok", **labels).inc()
         except Exception:
             logger.warning("Failed to record TTS request metrics", exc_info=True)
@@ -282,4 +297,16 @@ def queue_wait_from(result) -> float | None:
         value = result.get("queue_wait_s")
     except Exception:
         return None
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    return value if _valid_queue_wait(value) else None
+
+
+def _valid_queue_wait(value) -> bool:
+    try:
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value >= 0
+        )
+    except (OverflowError, TypeError, ValueError):
+        return False

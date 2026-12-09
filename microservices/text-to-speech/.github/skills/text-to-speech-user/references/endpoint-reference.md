@@ -68,8 +68,10 @@ monitoring/capacity-planning integrations rather than end-user client code.
 
 ## `GET /metrics`
 
-Prometheus text exposition for scraping (monitoring integrations, not
-end-user client code). Series: `tts_time_to_first_audio_seconds`,
+Prometheus text from the service itself; no Metrics Manager is needed.
+Use the deployed port and make a successful speech request before checking
+for timing samples. A missing endpoint on an older image means metrics are
+unavailable, not that synthesis is unhealthy. Series: `tts_time_to_first_audio_seconds`,
 `tts_generate_seconds`, `tts_rtf`, optional `tts_queue_wait_seconds`
 (histograms); `tts_requests_total{outcome="ok|error|timeout"}` (counter);
 `tts_requests_in_flight` (gauge). Labels: `model`, `device`, `precision`,
@@ -79,7 +81,7 @@ warm-up are not counted; 5xx and streams that fail after HTTP 200 count as
 empty writable directory. Full rules: `docs/user-guide/api-reference.md`.
 
 ```bash
-curl --noproxy '*' http://127.0.0.1:8011/metrics
+curl --noproxy '*' -fsS http://127.0.0.1:8011/metrics
 ```
 
 ---

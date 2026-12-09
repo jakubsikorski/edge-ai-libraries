@@ -7,11 +7,14 @@ Backends without incremental decoding emit a single event.
 import base64
 import json
 import logging
+import threading
 from io import BytesIO
 
+import anyio
 import soundfile as sf
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from api.error_responses import openai_error_response
 from dto.speech_dto import SpeechRequest
@@ -24,6 +27,35 @@ from utils.session_manager import generate_session_id
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    def __init__(self, content, **kwargs):
+        self._events = content
+        self._iteration_lock = threading.Lock()
+        super().__init__(self._iterate(), **kwargs)
+
+    def _iterate(self):
+        while True:
+            with self._iteration_lock:
+                try:
+                    event = next(self._events)
+                except StopIteration:
+                    return
+            yield event
+
+    def _close_events(self):
+        with self._iteration_lock:
+            self._events.close()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette's threadpool iterator does not close its sync source
+            # on disconnect. Wait for synthesis to finish before closing it.
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(self._close_events)
 
 
 def _wav_bytes(audio, sampling_rate: int) -> bytes:
@@ -55,9 +87,8 @@ def stream_speech(request: SpeechRequest):
 
     def event_stream():
         # Metrics live inside the generator so a response that is never
-        # iterated cannot leak the in-flight gauge. Outcomes are recorded
-        # before the corresponding yield; a client disconnect (GeneratorExit
-        # at a yield) leaves the request uncounted.
+        # iterated cannot leak the in-flight gauge. Success is recorded only
+        # after [DONE] is sent; errors are recorded before their error event.
         request_metrics.begin()
         emitted = 0
         try:
@@ -84,16 +115,16 @@ def stream_speech(request: SpeechRequest):
                 chunk_wait = queue_wait_from(chunk)
                 if chunk_wait is not None:
                     queue_wait_s = (queue_wait_s or 0.0) + chunk_wait
-                request_metrics.first_audio()
+                request_metrics.audio_ready()
                 emitted += 1
                 yield event
             if emitted == 0:
                 # Nothing to speak: a caller-input rejection, not counted.
                 request_metrics.reject()
                 yield f"data: {json.dumps({'error': 'Input text contains no pronounceable characters'})}\n\n"
-            else:
-                request_metrics.ok(audio_duration_s, queue_wait_s)
             yield "data: [DONE]\n\n"
+            if emitted:
+                request_metrics.ok(audio_duration_s, queue_wait_s)
         except ValueError as exc:
             # Before any audio: the same input rejection /v1/audio/speech
             # answers with HTTP 400, so it is not counted. After audio has
@@ -110,7 +141,7 @@ def stream_speech(request: SpeechRequest):
         finally:
             request_metrics.close()
 
-    return StreamingResponse(
+    return _ClosingStreamingResponse(
         event_stream(),
         media_type="text/event-stream",
         headers={
