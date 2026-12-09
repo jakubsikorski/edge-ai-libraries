@@ -89,7 +89,8 @@ http://<HOST_IP>:8102/v1/chatqna
 
 ## Decision Logic
 
-- If scope is omitted, run `core` checks first (`/health`, `/model`, `/metrics`, docs/openapi).
+- If scope is omitted, run `core` checks first (`/health`, `/model`, docs/openapi
+  and optional `/metrics`).
 - If runtime is `openvino`, include `/devices` checks.
 - If runtime is `ollama`, include `/ollama-models` and optional `/ollama-model` checks.
 - If user asks for full validation, run `all` checks.
@@ -132,11 +133,22 @@ echo "${BASE_URL}"
 ```bash
 curl -sS -w "\nHTTP_STATUS:%{http_code}\n" "${BASE_URL}/health"
 curl -sS -w "\nHTTP_STATUS:%{http_code}\n" "${BASE_URL}/model"
-curl -sS -o /dev/null -w "HTTP_STATUS:%{http_code}\n" "${BASE_URL}/metrics"
-curl -sS "${BASE_URL}/metrics" | grep -E '^chatqna_requests_total'
 curl -sS -w "\nHTTP_STATUS:%{http_code}\n" "http://${HOST_IP}:8102/v1/chatqna/docs"
 curl -sS -w "\nHTTP_STATUS:%{http_code}\n" "http://${HOST_IP}:8102/v1/chatqna/openapi.json"
 ```
+
+Check optional metrics independently of health and chat inference:
+
+```bash
+curl --noproxy '*' -sS -w "\nHTTP_STATUS:%{http_code}\n" "${BASE_URL}/metrics"
+```
+
+For direct backend access, use `http://127.0.0.1:8888/metrics` if exposed on
+loopback, or use the backend's service address from within its network.
+No Metrics Manager is required. A missing endpoint on an older image is
+unavailable, not a core smoke-test failure; on an image expected to serve
+metrics, report a scrape failure separately. Complete a chat request before
+checking for observations (`stream: true` for TTFT and decode rate).
 
 ### 4. Chat API Check
 
@@ -195,11 +207,15 @@ curl -sS -X DELETE "${BASE_URL}/documents?delete_all=true" \
   - note runtime-specific availability from API reference
 - docs/openapi unavailable:
   - verify gateway URL and service readiness via `/health`
+- `/metrics` unavailable:
+  - report `unavailable` for older images; for metrics-enabled images, check
+    direct backend access before investigating the gateway or collector
 
 ## Completion Criteria
 
 1. Requested scope is executed against the correct base URL.
 2. Runtime-specific checks match selected runtime.
 3. Response includes raw command evidence with HTTP statuses.
-4. Final summary clearly marks pass/fail by endpoint.
+4. Final summary marks pass/fail by endpoint and notes if optional metrics
+   are unavailable.
 5. For failures, provide one actionable next debugging step.

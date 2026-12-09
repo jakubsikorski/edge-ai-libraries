@@ -14,6 +14,8 @@ Prometheus metrics of the chat service, served on `GET /metrics`.
   timers. Recording never raises into inference.
 """
 
+import math
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional
@@ -115,13 +117,13 @@ def _safe(func, *args) -> None:
     try:
         func(*args)
     except Exception:  # Metrics must never break inference.
-        logger.debug("Recording a metric failed.", exc_info=True)
+        logger.debug("Recording a metric failed.")
 
 
 def observe(histogram: Histogram, value: Optional[float]) -> None:
     """Observes `value` (seconds or rate); `None` and negative values are dropped."""
 
-    if value is not None and value >= 0:
+    if value is not None and math.isfinite(value) and value >= 0:
         _safe(lambda: histogram.labels(**LABEL_VALUES).observe(value))
 
 
@@ -131,15 +133,21 @@ def observe_since(histogram: Histogram, start: float) -> None:
 
 # One worker: token recounts run off the event loop, in submission order.
 _recorder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chatqna-metrics")
+_recorder_slots = threading.BoundedSemaphore(64)
 
 
 def record_later(func: Callable[[], None]) -> None:
     """Runs `func` (a metrics recording) on the metrics thread, without waiting for it."""
 
+    if not _recorder_slots.acquire(blocking=False):
+        return
     try:
-        _recorder.submit(func)
+        future = _recorder.submit(_safe, func)
     except Exception:
-        logger.debug("Scheduling a metrics recording failed.", exc_info=True)
+        _recorder_slots.release()
+        logger.debug("Scheduling a metrics recording failed.")
+    else:
+        future.add_done_callback(lambda _: _recorder_slots.release())
 
 
 def flush(timeout: float = 5.0) -> None:
@@ -161,10 +169,12 @@ class GenerationStats:
         self.first: Optional[float] = None
         self.last: Optional[float] = None
         self.ttft: Optional[float] = None
+        self.decode_seconds: Optional[float] = None
         self.input_tokens: Optional[int] = None
         self.output_tokens: Optional[int] = None
         self.queue_started: Optional[float] = None
         self.engine = False
+        self.perf = False
 
     def queue_acquired(self, started: Optional[float] = None) -> None:
         """Observes the wait for the LLM, from `queue_started` (or `started`) to now."""
@@ -196,6 +206,7 @@ class GenerationStats:
 
         if perf is None:
             return
+        self.perf = True
         try:
             ttft_ms = float(perf.get_ttft().mean)
             if ttft_ms > 0:
@@ -203,7 +214,15 @@ class GenerationStats:
             self.output_tokens = int(perf.get_num_generated_tokens())
             self.input_tokens = int(perf.get_num_input_tokens())
         except Exception:
-            logger.debug("OpenVINO GenAI perf metrics unavailable.", exc_info=True)
+            logger.debug("OpenVINO GenAI perf metrics unavailable.")
+        try:
+            # GenAI timestamps use microseconds and their own clock. Text callbacks may
+            # buffer multiple tokens, so they cannot delimit the decode interval.
+            times = perf.raw_metrics.m_new_token_times
+            if len(times) >= 2:
+                self.decode_seconds = (float(times[-1]) - float(times[0])) / 1_000_000.0
+        except (AttributeError, TypeError, ValueError, IndexError):
+            logger.debug("OpenVINO GenAI token timestamps unavailable.")
 
     def record(self) -> None:
         """Observes TTFT, decode rate and token totals of a completed generation."""
@@ -211,20 +230,21 @@ class GenerationStats:
         try:
             self._record()
         except Exception:
-            logger.debug("Recording generation metrics failed.", exc_info=True)
+            logger.debug("Recording generation metrics failed.")
 
     def _record(self) -> None:
         ttft = self.ttft
         if ttft is None and self.started is not None and self.first is not None:
             ttft = self.first - self.started
-        observe(TTFT_SECONDS, ttft)
+        if self.output_tokens != 0:
+            observe(TTFT_SECONDS, ttft)
 
-        first = self.started + self.ttft if self.ttft is not None and self.started is not None else self.first
         tokens = self.output_tokens
-        if tokens is not None and tokens >= 2 and first is not None and self.last is not None:
-            duration = self.last - first
-            if duration > 0:
-                observe(DECODE_TOKENS_PER_SECOND, (tokens - 1) / duration)
+        duration = self.decode_seconds
+        if not self.perf and self.first is not None and self.last is not None:
+            duration = self.last - self.first
+        if tokens is not None and tokens >= 2 and duration is not None and duration > 0:
+            observe(DECODE_TOKENS_PER_SECOND, (tokens - 1) / duration)
         if tokens:
             _safe(lambda: OUTPUT_TOKENS.labels(**LABEL_VALUES).inc(tokens))
         if self.input_tokens:
@@ -239,16 +259,50 @@ def count_tokens(tokenizer: Any, text: Optional[str]) -> Optional[int]:
     try:
         return len(tokenizer.encode(text, add_special_tokens=False))
     except Exception:
-        logger.debug("Token count failed.", exc_info=True)
+        logger.debug("Token count failed.")
         return None
+
+
+def count_steps(streamer, stats) -> None:
+    """Count prompt IDs, then generated IDs, before the streamer buffers decoded text."""
+
+    put = getattr(streamer, "put", None)
+    if put is None:
+        return
+    prompt_seen = False
+
+    def counted_put(value):
+        nonlocal prompt_seen
+        try:
+            tokens = int(value.numel()) if hasattr(value, "numel") else int(getattr(value, "size", 1))
+            if prompt_seen:
+                if tokens > 0:
+                    stats.step(tokens=tokens, engine=True)
+            else:
+                prompt_seen = True
+                stats.input_tokens = tokens
+        except Exception:
+            logger.debug("Token step not recorded.")
+        put(value)
+
+    streamer.put = counted_put
+
+
+def generation_stats(run_manager):
+    """Find this request's metrics callback without depending on its concrete manager."""
+
+    for handler in getattr(run_manager, "handlers", None) or ():
+        stats = getattr(handler, "generation_stats", None)
+        if stats is not None:
+            return stats
+    return None
 
 
 class GenerationCallback(BaseCallbackHandler):
     """
     LangChain callback that times one LLM run of a chain: `on_llm_start` is the LLM call
-    start, each `on_llm_new_token` a generation step (the Hugging Face pipeline streams one
-    text item per generated token). The answer is recounted with `tokenizer`, because text
-    chunks are not tokens. OpenVINO GenAI reports into `generation_stats` directly.
+    start, each `on_llm_new_token` a text callback. OpenVINO backends report token IDs or
+    performance metrics directly into `generation_stats`, without recounting text.
     """
 
     run_inline = True
@@ -265,7 +319,8 @@ class GenerationCallback(BaseCallbackHandler):
         self.prompt = prompts[0] if prompts else None
 
     def on_llm_new_token(self, token, **kwargs) -> None:
-        self.generation_stats.step()
+        if token:
+            self.generation_stats.step()
 
     def on_llm_end(self, response, **kwargs) -> None:
         try:
@@ -300,6 +355,12 @@ class ChatRequestMetrics:
         started = time.perf_counter()
         state = {"status": None, "finished": None, "disconnected": False}
 
+        async def tracked_receive():
+            message = await receive()
+            if message["type"] == "http.disconnect" and state["finished"] is None:
+                state["disconnected"] = True
+            return message
+
         async def tracked_send(message) -> None:
             try:
                 await send(message)
@@ -318,16 +379,16 @@ class ChatRequestMetrics:
             gauge.inc()
         except Exception:
             gauge = None
-            logger.debug("In-flight gauge not updated.", exc_info=True)
+            logger.debug("In-flight gauge not updated.")
         try:
-            await self.app(scope, receive, tracked_send)
+            await self.app(scope, tracked_receive, tracked_send)
         except Exception as exc:
             if not (state["disconnected"] or _is_disconnect(exc)):
                 _count("error")
             raise
         else:
             status = state["status"]
-            if status is None or state["finished"] is None:
+            if state["disconnected"] or status is None or state["finished"] is None:
                 return  # Client went away before the last byte.
             if status >= 500:
                 _count("error")

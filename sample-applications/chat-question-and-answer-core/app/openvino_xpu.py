@@ -24,6 +24,7 @@ from langchain_core.outputs import GenerationChunk
 from pydantic import PrivateAttr
 
 from .logger import logger
+from .metrics import generation_stats
 
 
 class NpuLock:
@@ -283,7 +284,7 @@ class GenAILLM(LLM):
         parts: List[str] = []
 
         def streamer(text: str):
-            if stats is not None:
+            if stats is not None and text:
                 stats.step(engine=True)
             parts.append(text)
             if on_text is not None:
@@ -301,8 +302,8 @@ class GenAILLM(LLM):
                 stats.start(engine=True)
             result = self.ov_pipe.generate(prompt, generation_config, streamer)
 
-        if stats is not None:
-            stats.from_perf_metrics(getattr(result, "perf_metrics", None))
+            if stats is not None:
+                stats.from_perf_metrics(getattr(result, "perf_metrics", None))
         return "".join(parts)
 
     def generate_text(self, prompt: str, max_new_tokens: Optional[int] = None) -> str:
@@ -331,7 +332,7 @@ class GenAILLM(LLM):
         texts = TextQueue()
         cancel = threading.Event()
         errors: list = []
-        stats = _generation_stats(run_manager)
+        stats = generation_stats(run_manager)
 
         def work():
             try:
@@ -353,13 +354,3 @@ class GenAILLM(LLM):
 
         if errors:
             raise errors[0]
-
-
-def _generation_stats(run_manager: Optional[CallbackManagerForLLMRun]):
-    """The per-request `GenerationStats` of an `app.metrics.GenerationCallback`, if any."""
-
-    for handler in getattr(run_manager, "handlers", None) or ():
-        stats = getattr(handler, "generation_stats", None)
-        if stats is not None:
-            return stats
-    return None

@@ -319,14 +319,22 @@ or `NPU`, independently per model.
 
 ### `GET /metrics`
 
-Returns Prometheus metrics in the text exposition format (`text/plain; version=0.0.4`), for
-example for a Prometheus or Telegraf scrape of the backend (`http://<backend>:8888/v1/chatqna/metrics`).
+Returns Prometheus text from the service itself. Scrape the backend directly
+on port `8888` within the deployment network or use the gateway's
+`/v1/chatqna/metrics` route. Metrics Manager and other collectors are
+optional; startup and chat inference do not depend on a collector or send it
+any requests. On an older image without `/metrics`, treat the metrics as
+unavailable and check health and inference separately.
 
-Example:
+Examples (use the URL reachable from your client):
 
 ```bash
-curl -X GET "http://<HOST_IP>:8102/v1/chatqna/metrics"
+curl --noproxy '*' -fsS http://127.0.0.1:8102/v1/chatqna/metrics  # default gateway binding
+curl --noproxy '*' -fsS http://127.0.0.1:8888/metrics             # if the backend is exposed on loopback
 ```
+
+Complete a streamed `/chat` request before checking for TTFT or decode-rate
+observations; not every runtime or request path reports every series.
 
 Every series has the labels `model` (`LLM_MODEL_ID`), `device` (`LLM_DEVICE`) and `precision`
 (LLM weight format: `int8` on CPU/GPU, `int4` on NPU, `unknown` with Ollama). Durations are in
@@ -349,12 +357,18 @@ Notes:
 
 - Each `/chat` request is counted once. Rejected requests (`422`, `413`) and requests whose
   client disconnects before the last byte are not counted as `ok` or `error`.
+- Non-streamed `/chat` requests record request duration and outcome, but not TTFT, decode
+  rate or token counts. A successful non-streamed probe alone will leave those generation
+  histograms empty. Internal model warm-up calls bypass `/chat` and are not counted.
 - TTFT, decode rate and token counts are recorded only for answers that completed. With the
-  LLM on NPU they come from the OpenVINO GenAI performance metrics.
-- Without `RETURN_SOURCES` on CPU/GPU, token times come from the LangChain stream and the
-  answer is recounted with the tokenizer without special tokens. An end-of-sequence token
-  is then timed but not counted, so for answers that end with it the decode rate is low by
-  one step in `output tokens - 1` (under 1 % for answers over 100 tokens).
+  LLM on NPU they come from the OpenVINO GenAI performance metrics; decode rate requires
+  raw first/last-token timestamps and is omitted when they are unavailable.
+- On CPU/GPU, both streaming paths count the actual prompt and generated token IDs before
+  text decoding buffers them. Counts include special tokens such as end-of-sequence;
+  neither decoded chunks nor re-encoded answer text substitute for generated tokens.
+- Stream completion waits for pipeline postprocessing, so a late pipeline error is counted
+  as `error`, not `ok`. Generation metrics are best-effort; the background recorder drops
+  work instead of blocking inference if its bounded queue is full.
 - Histograms and counters are cumulative since the service started.
 
 ### `GET /ollama-models` (Ollama runtime)

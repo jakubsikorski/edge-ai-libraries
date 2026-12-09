@@ -482,6 +482,10 @@ class FakeTTFT:
 
 
 class FakePerfMetrics:
+    raw_metrics = types.SimpleNamespace(
+        m_new_token_times=[1_000_000, 1_100_000, 1_200_000, 1_300_000, 1_400_000]
+    )
+
     def get_ttft(self):
         return FakeTTFT()
 
@@ -534,6 +538,7 @@ def test_genai_uses_perf_metrics(client, mocker, chain, config, genai, return_so
     assert snap.delta("output_tokens") == 5
     assert snap.delta("input_tokens") == 7
     assert snap.delta("decode") == 1
+    assert snap.delta("decode_sum") == pytest.approx(10.0)
     # Generation lock (RETURN_SOURCES) or the GenAILLM lock (NPU lock on NPU).
     assert snap.delta("queue") == 1
 
@@ -606,12 +611,14 @@ def test_generation_stats_record_never_raises(mocker):
     stats.record()
 
 
-def test_observe_drops_missing_and_negative_values():
+def test_observe_drops_missing_negative_and_nonfinite_values():
     from app import metrics
 
     snap = Snapshot()
     metrics.observe(metrics.TTFT_SECONDS, None)
     metrics.observe(metrics.TTFT_SECONDS, -1.0)
+    metrics.observe(metrics.TTFT_SECONDS, float("inf"))
+    metrics.observe(metrics.TTFT_SECONDS, float("nan"))
     assert snap.delta("ttft") == 0
 
 
@@ -862,3 +869,277 @@ def test_queue_acquired_without_start_records_nothing():
     snap = Snapshot()
     GenerationStats().queue_acquired()
     assert snap.delta("queue") == 0
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_sources_waits_for_pipeline_postprocessing(client, mocker, chain, sources_path, fail):
+    class Postprocess(FakePipeline):
+        def __call__(self, *args, **kwargs):
+            super().__call__(*args, **kwargs)
+            time.sleep(0.05)
+            if fail:
+                raise RuntimeError("postprocessing failed")
+
+    mocker.patch.object(chain, "llm", FakePipelineLLM(Postprocess(tokens=["a ", "b"])))
+    snap = Snapshot()
+    started = time.perf_counter()
+
+    assert client.post("/chat", json={"input": "How?", "stream": True}).status_code == 200
+    elapsed = time.perf_counter() - started
+    assert chain._generation_lock.acquire(timeout=5)
+    chain._generation_lock.release()
+
+    assert snap.delta("error") == int(fail)
+    assert snap.delta("ok") == int(not fail)
+    assert snap.delta("ttft") == int(not fail)
+    assert elapsed >= 0.05
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_wrapper_observes_disconnect_from_receive(fail):
+    from app.metrics import ChatRequestMetrics
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        pass
+
+    async def inner(scope, receive, send):
+        await receive()
+        if fail:
+            raise RuntimeError("failed after disconnect")
+        await send({"type": "http.response.start", "status": 200})
+        await send({"type": "http.response.body", "body": b""})
+
+    snap = Snapshot()
+    if fail:
+        with pytest.raises(RuntimeError):
+            await ChatRequestMetrics(inner)({"type": "http"}, receive, send)
+    else:
+        await ChatRequestMetrics(inner)({"type": "http"}, receive, send)
+    assert snap.changed() == {}
+
+
+def test_genai_does_not_mix_text_timestamps_with_perf_metrics():
+    from app.metrics import GenerationStats
+
+    class NoTokenTimes(FakePerfMetrics):
+        raw_metrics = None
+
+    stats = GenerationStats()
+    stats.start(engine=True)
+    stats.step(engine=True)
+    time.sleep(0.001)
+    stats.step(engine=True)
+    stats.from_perf_metrics(NoTokenTimes())
+    snap = Snapshot()
+    stats.record()
+
+    assert snap.delta("ttft") == 1
+    assert snap.delta("output_tokens") == 5
+    assert snap.delta("decode") == 0
+
+
+@pytest.mark.parametrize("fail_at", [None, "before", "after"])
+def test_default_hf_stream_counts_ids_and_propagates_worker_errors(client, default_path, fail_at):
+    pytest.importorskip("langchain_huggingface")
+    from app.openvino_backend import HuggingFacePipeline
+    import torch
+
+    class Tokenizer:
+        def decode(self, ids, **kwargs):
+            return "".join({1: "an", 2: "swer", 3: " ", 4: ""}[int(i)] for i in ids)
+
+        def encode(self, text, **kwargs):
+            # Re-encoding text cannot recover its original token IDs or special tokens.
+            return [42]
+
+    class Pipeline:
+        tokenizer = Tokenizer()
+        task = "text-generation"
+        model = types.SimpleNamespace(name_or_path="fake")
+
+        def __call__(self, text_inputs, streamer, **kwargs):
+            if fail_at == "before":
+                raise RuntimeError("generation failed")
+            streamer.put(torch.tensor([[10, 11, 12]]))
+            for token in [1, 2, 3, 4]:
+                time.sleep(0.005)
+                streamer.put(torch.tensor([token]))
+            streamer.end()
+            if fail_at == "after":
+                raise RuntimeError("postprocessing failed")
+
+    default_path(HuggingFacePipeline(pipeline=Pipeline()))
+    snap = Snapshot()
+
+    response = client.post("/chat", json={"input": "Q?", "stream": True})
+
+    assert response.status_code == 200
+    if fail_at:
+        assert snap.changed() == {"error": 1}
+        return
+    assert snap.delta("ok") == 1
+    assert snap.delta("input_tokens") == 3
+    assert snap.delta("output_tokens") == 4
+    assert snap.delta("ttft") == 1
+    assert snap.delta("decode") == 1
+
+
+async def test_real_hf_adapter_cancellation_stops_generation(default_path):
+    pytest.importorskip("langchain_huggingface")
+    import torch
+    from app.huggingface_metrics import HuggingFacePipeline
+    from app.server import app
+
+    done = threading.Event()
+    cleanup = threading.Event()
+    disconnected = asyncio.Event()
+
+    class Tokenizer:
+        def decode(self, ids, **kwargs):
+            return " ".join("token" for _ in ids) + " "
+
+    class Pipeline:
+        tokenizer = Tokenizer()
+        model = types.SimpleNamespace(name_or_path="fake")
+
+        def __call__(self, text_inputs, streamer, stopping_criteria, **kwargs):
+            try:
+                streamer.put(torch.tensor([[1, 2]]))
+                while not cleanup.is_set() and not any(c(None, None) for c in stopping_criteria):
+                    streamer.put(torch.tensor([3]))
+                    time.sleep(0.005)
+                streamer.end()
+            finally:
+                done.set()
+
+    default_path(HuggingFacePipeline(pipeline=Pipeline()))
+    requested = False
+
+    async def receive():
+        nonlocal requested
+        if not requested:
+            requested = True
+            return {"type": "http.request", "body": b'{"input":"Q?","stream":true}'}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            disconnected.set()
+
+    snap = Snapshot()
+    try:
+        await asyncio.wait_for(app(_chat_scope(), receive, send), timeout=5)
+        assert await asyncio.to_thread(done.wait, 2)
+        assert snap.changed() == {}
+    finally:
+        cleanup.set()
+        assert await asyncio.to_thread(done.wait, 2)
+
+
+def test_hf_adapter_concurrent_streams_keep_stats_and_pipeline_isolated():
+    pytest.importorskip("langchain_huggingface")
+    import torch
+    from concurrent.futures import ThreadPoolExecutor
+    from app.huggingface_metrics import HuggingFacePipeline
+    from app.metrics import GenerationCallback
+
+    barrier = threading.Barrier(2)
+
+    class Tokenizer:
+        def decode(self, ids, **kwargs):
+            return " ".join("token" for _ in ids) + " "
+
+    class Pipeline:
+        tokenizer = Tokenizer()
+        model = types.SimpleNamespace(name_or_path="fake")
+
+        def __call__(self, text_inputs, streamer, **kwargs):
+            barrier.wait(timeout=5)
+            tokens = int(text_inputs)
+            streamer.put(torch.arange(tokens).unsqueeze(0))
+            for _ in range(tokens):
+                streamer.put(torch.tensor([1]))
+            streamer.end()
+
+    pipeline = Pipeline()
+    llm = HuggingFacePipeline(pipeline=pipeline)
+
+    def run(tokens):
+        callback = GenerationCallback()
+        manager = types.SimpleNamespace(
+            handlers=[callback], on_llm_new_token=callback.on_llm_new_token
+        )
+        list(llm._stream(str(tokens), run_manager=manager))
+        return callback.generation_stats
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        stats = list(executor.map(run, [2, 4]))
+
+    assert [s.input_tokens for s in stats] == [2, 4]
+    assert [s.output_tokens for s in stats] == [2, 4]
+    assert all(s.first is not None and s.last >= s.first for s in stats)
+    assert llm.pipeline is pipeline
+
+
+def test_real_transformers_generation_reports_engine_metrics(client, default_path):
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("langchain_huggingface")
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from app.huggingface_metrics import HuggingFacePipeline
+
+    vocab = {token: i for i, token in enumerate(
+        ["[UNK]", "[PAD]", "[EOS]", "Human", ":", "Q", "?", "answer"]
+    )}
+    raw = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    raw.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=raw, unk_token="[UNK]", pad_token="[PAD]", eos_token="[EOS]"
+    )
+    model = transformers.GPT2LMHeadModel(transformers.GPT2Config(
+        vocab_size=len(vocab), n_layer=1, n_head=1, n_embd=8, n_positions=128,
+        eos_token_id=2, pad_token_id=1,
+    ))
+    pipeline = transformers.pipeline(
+        "text-generation", model=model, tokenizer=tokenizer, max_new_tokens=3,
+        do_sample=False, suppress_tokens=[0, 1, 2],
+    )
+    default_path(HuggingFacePipeline(pipeline=pipeline))
+    snap = Snapshot()
+
+    response = client.post("/chat", json={"input": "Q?", "stream": True})
+
+    assert response.status_code == 200
+    assert snap.delta("ok") == 1
+    assert snap.delta("ttft") == 1
+    assert snap.delta("decode") == 1
+    assert snap.delta("input_tokens") == len(tokenizer.encode("Human: Q: Q?"))
+    assert snap.delta("output_tokens") == 3
+
+
+def test_recorder_drops_backlog_without_blocking_and_recovers(mocker):
+    from app import metrics
+
+    entered = threading.Event()
+    release = threading.Event()
+    mocker.patch.object(metrics, "_recorder_slots", threading.BoundedSemaphore(1))
+    recording = mocker.Mock()
+
+    def blocked():
+        entered.set()
+        assert release.wait(timeout=5)
+
+    try:
+        metrics.record_later(blocked)
+        assert entered.wait(timeout=5)
+        metrics.record_later(recording)
+        recording.assert_not_called()
+    finally:
+        release.set()
+        metrics.flush()
+    metrics.record_later(recording)
+    metrics.flush()
+    recording.assert_called_once()

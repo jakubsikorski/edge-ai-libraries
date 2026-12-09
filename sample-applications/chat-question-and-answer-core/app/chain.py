@@ -2,6 +2,7 @@ from .config import config
 from .document import load_file_document
 from .logger import logger
 from . import metrics
+from .metrics import count_steps as _count_steps
 from .openvino_xpu import PromptTooLongError
 from langchain_classic.retrievers.contextual_compression import ContextualCompressionRetriever
 from langchain_community.vectorstores import FAISS
@@ -169,8 +170,9 @@ async def process_query(chain=None, query: str = ""):
     """
 
     callback = metrics.GenerationCallback(_tokenizer())
-    async for chunk in chain.astream(query, config={"callbacks": [callback]}):
-        yield f"data: {chunk}\n\n"
+    async with contextlib.aclosing(chain.astream(query, config={"callbacks": [callback]})) as chunks:
+        async for chunk in chunks:
+            yield f"data: {chunk}\n\n"
     # Only completed answers are recorded (not failures or client disconnects). The token
     # recount runs on the metrics thread, off the event loop and the response.
     metrics.record_later(callback.record)
@@ -422,35 +424,11 @@ def answer_with_sources(query: str):
     return answer, build_sources(docs)
 
 
-def _count_steps(streamer, stats) -> None:
-    """
-    Wraps `streamer.put`, which `generate()` calls first with the prompt ids and then once
-    per decoding step with the new token ids, to time and count generated tokens.
-    """
-
-    put = getattr(streamer, "put", None)
-    if put is None:
-        return
-    prompt_seen = False
-
-    def counted_put(value):
-        nonlocal prompt_seen
-        try:
-            tokens = int(value.numel()) if hasattr(value, "numel") else int(getattr(value, "size", 1))
-            if prompt_seen:
-                stats.step(tokens=tokens, engine=True)
-            else:
-                prompt_seen = True
-                stats.input_tokens = tokens
-        except Exception:
-            logger.debug("Token step not recorded.", exc_info=True)
-        put(value)
-
-    streamer.put = counted_put
-
-
 def _generate(prompt_text: str, streamer, cancel: threading.Event, errors: list, stats=None) -> None:
     stats = stats if stats is not None else metrics.GenerationStats()
+    # generate() must not terminate the consumer before postprocessing can fail.
+    end = streamer.end
+    streamer.end = lambda: None
     try:
         wait = time.perf_counter()
         while not _generation_lock.acquire(timeout=0.1):
@@ -484,15 +462,13 @@ def _generate(prompt_text: str, streamer, cancel: threading.Event, errors: list,
                     max_new_tokens=config.MAX_TOKENS,
                     return_full_text=False,
                 )
-            if not cancel.is_set():
-                stats.record()
         finally:
             _generation_lock.release()
     except Exception as exc:
         errors.append(exc)
     finally:
         # Unblocks the consumer also when generation failed or never started.
-        streamer.end()
+        end()
 
 
 async def stream_answer(prompt_text: str):
@@ -520,23 +496,19 @@ async def stream_answer(prompt_text: str):
     threading.Thread(
         target=_generate, args=(prompt_text, streamer, cancel, errors, stats), daemon=True
     ).start()
-    finished = False
     try:
         while True:
             # Abandoned on cancellation (client disconnect); streamer.end() unblocks the thread.
             chunk = await anyio.to_thread.run_sync(next, streamer, None, abandon_on_cancel=True)
             if chunk is None:
-                finished = True
                 break
             yield chunk
     finally:
-        # generate() ends the streamer before the pipeline returns: a consumer that read
-        # to the end must not cancel, so the completed generation is still recorded.
-        if not finished:
-            cancel.set()
+        cancel.set()
 
     if errors:
         raise errors[0]
+    stats.record()
 
 
 async def process_query_with_sources(query: str = ""):
