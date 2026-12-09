@@ -51,7 +51,7 @@ class PyTorchQwenTTSService(BaseTTSService):
         normalized_text = self._validate_text(text)
         chosen_language, chosen_speaker = self._resolve_voice_request(language, speaker)
 
-        with self._inference_lock:
+        with self._timed_inference_lock(self._inference_lock) as queue_wait_s:
             if self.config.model_variant == "custom_voice":
                 wavs, sample_rate = self.model.generate_custom_voice(
                     text=normalized_text,
@@ -70,7 +70,7 @@ class PyTorchQwenTTSService(BaseTTSService):
                     f"Unsupported configured model_variant: {self.config.model_variant}. Use custom_voice or voice_design."
                 )
 
-        return self._build_result(wavs[0], sample_rate, chosen_speaker, chosen_language, instructions)
+        return self._build_result(wavs[0], sample_rate, chosen_speaker, chosen_language, instructions, queue_wait_s=queue_wait_s)
 
     def get_model_info(self) -> dict:
         return self._build_model_info(IMPLEMENTATION_NAME, self.model)

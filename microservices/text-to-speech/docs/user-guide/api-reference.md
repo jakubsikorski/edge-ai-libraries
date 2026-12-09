@@ -94,6 +94,57 @@ status=$(
 if [ "$status" = "200" ]; then echo "Success: saved audio to speech.wav"; else echo "Failure: HTTP $status"; cat speech.wav; rm -f speech.wav; fi
 ```
 
+## `GET /metrics`
+
+Prometheus text exposition (`Content-Type: text/plain; version=...`) of
+per-request measurements for `POST /v1/audio/speech` and
+`POST /v1/audio/speech/stream`. Existing responses and `GET /v1/performance`
+are unchanged.
+
+```bash
+curl --noproxy '*' http://127.0.0.1:8011/metrics
+```
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `tts_time_to_first_audio_seconds` | histogram | Request start to the first playable audio encoded and ready to send (WAV, plus base64/JSON where used). For `/v1/audio/speech` and single-chunk backends (SpeechT5) it equals `tts_generate_seconds`. Not playback start. |
+| `tts_generate_seconds` | histogram | Request start to the final encoded audio. |
+| `tts_rtf` | histogram | Real-time factor: `tts_generate_seconds` divided by the audio duration computed from the raw samples. Skipped when the audio is empty. |
+| `tts_queue_wait_seconds` | histogram | Time waiting for the backend inference lock (summed over phrases on the stream). Absent for backends without a lock. |
+| `tts_requests_total{outcome}` | counter | Requests by outcome: `ok`, `error`, `timeout`. `timeout` is exported at 0; the service has no request timeouts. |
+| `tts_requests_in_flight` | gauge | Requests currently being synthesized. |
+
+Labels: `model` (`models.tts.name`), `device` (resolved inference device,
+`unknown` if the request failed before resolution), `precision`
+(`models.tts.dtype`), and `outcome` on the counter. No request content, IDs,
+or session IDs are used as labels.
+
+Counting rules:
+
+- Each request is counted once. Caller-input rejections (HTTP 400 and 422,
+  and the same rejections reported as an SSE error event before any audio,
+  including input with no pronounceable characters) are not counted.
+- HTTP 5xx responses, audio encoding failures, and streams that fail after
+  HTTP 200 (SSE error event) count as `error`. They add no generate, RTF or
+  queue-wait samples; a stream that already sent audio keeps its time to
+  first audio sample.
+- Timers start when the endpoint handler runs, so request body parsing and
+  any wait for a server worker thread are excluded. On the stream, generate
+  time includes the time spent sending earlier chunks to a slow client.
+- A client that disconnects from the stream is counted neither `ok` nor
+  `error`; time to first audio is still recorded if the first chunk was sent.
+- Startup warm-up is not counted.
+- Latency buckets reach 300 s (a cold iGPU can take 40-75 s per new input
+  shape); RTF buckets cover 0.025-100.
+
+Multiple workers: with `TEXT_TO_SPEECH_WORKERS` greater than 1, set
+`PROMETHEUS_MULTIPROC_DIR` to an empty directory writable by the service user
+(for example a `tmpfs` mount) so `/metrics` aggregates all workers; the
+in-flight gauge is the sum over live workers (`livesum`; files of exited
+workers are dropped at scrape time). Empty the directory on every service
+start (a fresh `tmpfs` does this). Without the variable, each worker reports
+only its own requests and a warning is logged at startup.
+
 ## Sessions
 
 When `pipeline.persist_outputs` is enabled, each `wav` response is

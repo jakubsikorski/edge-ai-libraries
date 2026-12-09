@@ -109,10 +109,10 @@ class OpenVinoSpeechT5Service(BaseTTSService):
         voice = speecht5_voices.resolve_voice(chosen_speaker)
         speaker_embedding = self._speaker_embedding_tensor(voice.name)
 
-        with self._inference_lock:
+        with self._timed_inference_lock(self._inference_lock) as queue_wait_s:
             result = self.model.generate(spoken_text, speaker_embedding)
         audio = _speech_tensor_to_numpy(result.speeches[0])
-        return self._build_result(audio, self.sample_rate, voice.name, chosen_language, instructions)
+        return self._build_result(audio, self.sample_rate, voice.name, chosen_language, instructions, queue_wait_s=queue_wait_s)
 
     def get_model_info(self) -> dict:
         info = self._build_model_info(IMPLEMENTATION_NAME, self.model)

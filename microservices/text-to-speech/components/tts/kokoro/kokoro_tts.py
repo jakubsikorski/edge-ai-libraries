@@ -112,10 +112,10 @@ class KokoroTTSService(BaseTTSService):
             raise ValueError("Kokoro does not support free-form voice instructions.")
 
         voice = self._resolve_kokoro_voice(chosen_speaker)
-        with self._inference_lock:
+        with self._timed_inference_lock(self._inference_lock) as queue_wait_s:
             audio, sample_rate = self.k.create(spoken_text, voice=voice, speed=1.0, lang=_LANG)
         audio = np.asarray(audio, dtype=np.float32).reshape(-1)
-        return self._build_result(audio, sample_rate, voice, chosen_language, instructions)
+        return self._build_result(audio, sample_rate, voice, chosen_language, instructions, queue_wait_s=queue_wait_s)
 
     def synthesize_stream(
         self,
@@ -137,10 +137,10 @@ class KokoroTTSService(BaseTTSService):
             spoken = normalize_for_speech(phrase)
             if not spoken:
                 continue
-            with self._inference_lock:
+            with self._timed_inference_lock(self._inference_lock) as queue_wait_s:
                 audio, sample_rate = self.k.create(spoken, voice=voice, speed=1.0, lang=_LANG)
             audio = np.asarray(audio, dtype=np.float32).reshape(-1)
-            yield self._build_result(audio, sample_rate, voice, chosen_language, instructions)
+            yield self._build_result(audio, sample_rate, voice, chosen_language, instructions, queue_wait_s=queue_wait_s)
 
     def get_model_info(self) -> dict:
         info = self._build_model_info(IMPLEMENTATION_NAME, self.k)

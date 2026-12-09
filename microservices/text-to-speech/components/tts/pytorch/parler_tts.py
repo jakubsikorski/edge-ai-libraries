@@ -147,7 +147,7 @@ class PyTorchParlerTTSService(BaseTTSService):
         prompt_input_ids = prompt_inputs.input_ids.to(self.device)
         prompt_attention_mask = prompt_inputs.attention_mask.to(self.device)
 
-        with self._inference_lock:
+        with self._timed_inference_lock(self._inference_lock) as queue_wait_s:
             with torch.inference_mode(), _suppress_prompt_attention_mask_warning():
                 generation = self.model.generate(
                     input_ids=input_ids,
@@ -157,7 +157,7 @@ class PyTorchParlerTTSService(BaseTTSService):
                 )
 
         audio = generation.detach().cpu().numpy().reshape(-1)
-        return self._build_result(audio, self.sample_rate, chosen_speaker, chosen_language, instructions)
+        return self._build_result(audio, self.sample_rate, chosen_speaker, chosen_language, instructions, queue_wait_s=queue_wait_s)
 
     def get_model_info(self) -> dict:
         info = self._build_model_info(IMPLEMENTATION_NAME, self.model)
