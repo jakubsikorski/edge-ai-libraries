@@ -10,6 +10,7 @@ dependencies.
 """
 import logging
 import re
+from time import perf_counter
 
 from components.asr.base_asr import BaseASR
 from utils.config_loader import config
@@ -98,16 +99,17 @@ class Paraformer(BaseASR):
     def transcribe(self, audio_path: str, temperature: float = 0.0, language: str | None = None) -> dict:
         # `language` is accepted for interface parity with the Whisper providers;
         # the Paraformer model itself is language-specific (chosen via model name).
+        # FunASR's timestamp branch does not handle the English BPE tokenizer.
+        timestamps = self.model_key != "paraformer-en"
+        started = perf_counter()
         try:
             res = self.model.generate(
-                input=audio_path, pred_timestamp=True,
-                sentence_timestamp=True, batch_size_s=300,
+                input=audio_path, pred_timestamp=timestamps,
+                sentence_timestamp=timestamps, batch_size_s=300,
             )
+            inference_s = perf_counter() - started
 
-            if not res:
-                return {"text": "", "segments": [], "language": self.language}
-
-            out = res[0]
+            out = res[0] if res else {}
             segments = []
             for s in out.get("sentence_info", []):
                 segments.append({
@@ -120,12 +122,14 @@ class Paraformer(BaseASR):
                 "text": out.get("text", "").strip(),
                 "segments": segments,
                 "language": self.language,
+                "timings": {"inference_s": inference_s},
             }
 
         except Exception as exc:
             if _is_empty_input_error(str(exc)):
+                inference_s = perf_counter() - started
                 logger.info("[ASR] empty/silent audio chunk skipped: %s", audio_path)
             else:
                 logger.exception("[ASR] Paraformer transcription failed")
                 raise
-            return {"text": "", "segments": [], "language": self.language}
+            return {"text": "", "segments": [], "language": self.language, "timings": {"inference_s": inference_s}}

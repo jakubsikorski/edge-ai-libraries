@@ -372,7 +372,9 @@ class WhisperCppTests(unittest.TestCase):
 
         with self._install_fake_pywhispercpp(FakeModel), patch(
             "components.asr.whispercpp.whisper.os.path.isfile", return_value=True
-        ), patch("utils.ensure_model.get_asr_model_path", return_value="/tmp/models"):
+        ), patch("utils.ensure_model.get_asr_model_path", return_value="/tmp/models"), patch(
+            "components.asr.whispercpp.whisper.perf_counter", side_effect=[10.0, 10.25]
+        ):
             asr = WhisperCpp(model_name="whisper-small", device="CPU")
             result = asr.transcribe("/tmp/audio.wav", temperature=0.0, language=None)
 
@@ -381,6 +383,7 @@ class WhisperCppTests(unittest.TestCase):
         self.assertEqual(result["meta"]["segments_total"], 2)
         self.assertEqual(result["meta"]["segments_kept"], 1)
         self.assertEqual(result["meta"]["segments_dropped"], 0)
+        self.assertEqual(result["timings"], {"inference_s": 0.25})
         self.assertNotIn("language", asr.model.transcribe_kwargs)
 
     def test_whispercpp_filters_hallucination_like_segments(self):

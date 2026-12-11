@@ -61,14 +61,17 @@ example `CPU`, `GPU`, `NPU`), `precision` (configured `weight_format`, or
   `audio_analyzer_audio_duration_seconds_sum` divided by
   `audio_analyzer_inference_seconds_sum`. Both histograms are exported from
   the same completed requests.
-- Inference time is the model call only: `generate()` for OpenVINO GenAI, the
-  encoder and decoder for OpenVINO, and `transcribe()` (which includes file
-  decoding) for `openai`. For `whispercpp` and `funasr` it is the whole
-  backend call.
+- Inference time measures native recognition: `generate()` for OpenVINO
+  GenAI Whisper, the encoder and decoder for legacy OpenVINO Whisper,
+  `transcribe()` for `openai` and `whispercpp` Whisper (including file
+  decoding), and `generate()` for FunASR Paraformer (including its built-in
+  VAD and punctuation). The service's chunking and transcript formatting
+  are excluded.
 - Audio duration is the decoded sample count for OpenVINO and OpenVINO GenAI.
   For `openai`, `whispercpp` and `funasr` it is the chunk length.
 - `audio_analyzer_queue_wait_seconds` exists only for providers with a
-  transcribe lock (`openvino`, `openai`).
+  transcribe lock (`openvino` in either mode, and `openai`). It is absent,
+  not zero, for `whispercpp` and `funasr`.
 - Values are cumulative since the process started.
 - `GET /v1/performance` is unchanged and still reports only the last ASR call.
 
@@ -99,6 +102,10 @@ configured model is an English-only Whisper checkpoint (a `.en` suffix, such as
 `distil-small.en`). Those checkpoints have no language token at all and reject
 any hint, so the service drops it for them only — multilingual deployments
 always receive the caller's `language`.
+
+FunASR Paraformer models use the language of the configured model.
+`paraformer-en` returns transcript text without sentence timestamps; use
+`json` or `text` for this model rather than relying on subtitle timings.
 
 Example:
 

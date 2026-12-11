@@ -48,12 +48,13 @@ Only `POST /v1/audio/transcriptions` is measured (with and without
 `stream=true`); VSS routes, `/v1/audio/transcriptions/stream`, `/v1/realtime`
 and the startup warm-up are not counted.
 
-- `audio_analyzer_inference_seconds` (histogram): model time per request,
-  summed over chunks.
+- `audio_analyzer_inference_seconds` (histogram): time in the native
+  recognition calls, summed over chunks, for OpenVINO Whisper (both
+  modes), OpenAI Whisper, whisper.cpp, and FunASR Paraformer.
 - `audio_analyzer_audio_duration_seconds` (histogram): decoded audio per
   request. RTFx = audio `_sum` ÷ inference `_sum`.
 - `audio_analyzer_queue_wait_seconds` (histogram): wait for the backend lock
-  (`openvino`, `openai` providers only).
+  (`openvino`, `openai` providers only; absent does not mean zero).
 - `audio_analyzer_requests_total{outcome}` (counter): `ok`, `error`, `timeout`
   (always `0`, no timeout is enforced). 4xx rejections and client disconnects
   are not counted; a stream that fails after HTTP 200 is `error`.

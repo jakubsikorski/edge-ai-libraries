@@ -502,6 +502,7 @@ class FakeBackend:
     """ASR backend double. ``timings`` None mimics whispercpp/funasr."""
 
     timings = None
+    includes_segments = True
     calls = 0
 
     def __init__(self, model_name, device, revision):
@@ -509,7 +510,8 @@ class FakeBackend:
 
     def transcribe(self, audio_path, temperature=0.0, language=None):
         del audio_path, temperature, language
-        result = {"text": "hello", "segments": [{"start": 0.0, "end": 1.0, "text": "hello"}], "language": "en"}
+        segments = [{"start": 0.0, "end": 1.0, "text": "hello"}] if self.includes_segments else []
+        result = {"text": "hello", "segments": segments, "language": "en"}
         if FakeBackend.timings is not None:
             result["timings"] = dict(FakeBackend.timings[FakeBackend.calls % len(FakeBackend.timings)])
         FakeBackend.calls += 1
@@ -520,12 +522,13 @@ class FakeBackend:
 
 
 @contextmanager
-def _fake_backend(timings):
+def _fake_backend(timings, *, includes_segments=True):
     FakeBackend.timings = timings
     FakeBackend.calls = 0
     key = ("fake-metrics-backend", timings is None)
     with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
         stack.enter_context(patch.object(app_paths, "STORAGE_ROOT", tmpdir))
+        stack.enter_context(patch.object(FakeBackend, "includes_segments", includes_segments))
         stack.enter_context(
             patch.object(ASRComponent, "_resolve_backend", staticmethod(lambda p, m, d: (FakeBackend, key, "CPU")))
         )
@@ -625,6 +628,55 @@ class ASRComponentStatsTests(unittest.TestCase):
                 ok=2.0,
             ),
         )
+
+    def test_inference_only_backends_export_rtfx_inputs_without_queue_wait(self):
+        from utils.config_loader import config
+
+        for provider, model, dtype in (
+            ("whispercpp", "whisper-tiny", "q5_1"),
+            ("funasr", "paraformer-en", "default"),
+        ):
+            labels = {"model": model, "device": "CPU", "precision": dtype}
+            asr = config.models.asr
+            with (
+                self.subTest(provider=provider),
+                patch.object(asr, "provider", provider),
+                patch.object(asr, "name", model),
+                patch.object(asr, "weight_format", "q5_1"),
+                _fake_backend(({"inference_s": 0.5},), includes_segments=provider != "funasr") as tmpdir,
+                patch("pipeline.resolve_asr_device", return_value="CPU"),
+                patch("pipeline.chunk_by_silence", side_effect=lambda *a, **k: iter(_chunks((0.0, 2.0)))),
+                patch("main.ensure_model"),
+                patch("main.preload_models"),
+                patch("main.provision_at_startup"),
+                patch("api.openai_endpoints.resolve_asr_device", return_value="CPU"),
+            ):
+                saved = os.path.join(tmpdir, "clip.wav")
+                with open(saved, "wb") as handle:
+                    handle.write(b"fake-audio")
+                with (
+                    patch("api.openai_endpoints.save_audio_file", return_value=("clip.wav", saved)),
+                    TestClient(main.app) as client,
+                ):
+                    before = _snapshot(labels)
+                    for stream in ("false", "true"):
+                        response = _post(client, stream=stream)
+                        self.assertEqual(response.status_code, 200, response.text)
+                        self.assertNotIn("timings", response.text)
+                        if stream == "false":
+                            self.assertEqual(response.json()["text"], "hello")
+                        else:
+                            self.assertIn('"type": "transcript.text.done", "text": "hello"', response.text)
+                    self.assertEqual(
+                        _delta(before, _snapshot(labels)),
+                        _zero_delta(
+                            ok=2.0,
+                            audio_analyzer_inference_seconds_count=2.0,
+                            audio_analyzer_inference_seconds_sum=1.0,
+                            audio_analyzer_audio_duration_seconds_count=2.0,
+                            audio_analyzer_audio_duration_seconds_sum=4.0,
+                        ),
+                    )
 
     def test_warmup_is_not_recorded(self):
         from utils import preload_models

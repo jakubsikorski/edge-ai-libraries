@@ -564,6 +564,11 @@ class ASRComponent(PipelineComponent):
                             transcribed_lines.append(text)
 
                         transcribed_text = "\n".join(transcribed_lines) + "\n"
+                    elif self.provider.lower() == "funasr":
+                        # The English BPE model returns text without timestamped segments.
+                        text = self._clean_segment_text((transcription.get("text") or "").strip())
+                        if text and not self._is_hallucination_phrase(text):
+                            transcribed_text = text
 
                 yield {
                     **chunk_data,
