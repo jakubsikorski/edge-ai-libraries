@@ -125,8 +125,14 @@ Send a successful speech request before checking for timing samples.
 
 Labels: `model` (`models.tts.name`), `device` (resolved inference device,
 `unknown` if the request failed before resolution), `precision`
-(`models.tts.dtype`), and `outcome` on the counter. No request content, IDs,
-or session IDs are used as labels.
+(`models.tts.dtype` for models that use it, `default` for Kokoro's fixed
+ONNX weights), and `outcome` on the counter. No request content, IDs, or
+session IDs are used as labels.
+
+The same metrics cover Kokoro (ONNX Runtime on CPU, regardless of the
+configured runtime) and SpeechT5 (OpenVINO GenAI on CPU or GPU).
+Availability of other model/runtime combinations is documented in
+[configuration](get-started/configuration.md).
 
 Counting rules:
 
@@ -143,7 +149,7 @@ Counting rules:
   event or completing the backend iterator. It includes the time spent
   sending earlier chunks to a slow client.
 - A client that disconnects from the stream is counted neither `ok` nor
-  `error`; time to first audio is still recorded if the first chunk was sent.
+  `error`; time to first audio is still recorded if the first chunk was encoded.
   In-flight cleanup is deterministic on disconnect, including when sending
   an SSE error event fails; an already-recorded service error remains an error.
   Success is counted only after the final `[DONE]` event is sent.

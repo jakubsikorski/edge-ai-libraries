@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import anyio
+import numpy as np
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 from prometheus_client.parser import text_string_to_metric_families
@@ -25,6 +26,7 @@ from starlette.requests import ClientDisconnect
 import main
 from api import streaming_endpoints
 from components.tts.base import TTSServiceConfig
+from components.tts.kokoro.kokoro_tts import KokoroTTSService
 from dto.speech_dto import SpeechRequest
 from utils import metrics
 
@@ -118,6 +120,42 @@ class _Patched:
 
 
 class SpeechEndpointMetricsTests(unittest.TestCase):
+    def test_kokoro_stream_reports_phrase_audio_across_runtime_selectors(self):
+        sample_rate = 24000
+        audio = np.zeros(sample_rate // 2, dtype=np.float32)
+        synthesizer = SimpleNamespace(
+            create=lambda *args, **kwargs: (audio, sample_rate),
+            get_voices=lambda: ["af_heart"],
+        )
+        tts_cfg = metrics.config.models.tts
+        for runtime in ("openvino", "pytorch", "kokoro"):
+            with (
+                self.subTest(runtime=runtime),
+                patch.object(tts_cfg, "name", "kokoro"),
+                patch.object(tts_cfg, "runtime", runtime),
+                patch.object(tts_cfg, "dtype", "int8"),
+                patch.object(tts_cfg, "device", "CPU"),
+                patch.object(KokoroTTSService, "_models", {}),
+                patch.object(KokoroTTSService, "_load_model", return_value=synthesizer),
+                patch("main.ensure_model"),
+                patch("main.preload_models"),
+                TestClient(main.app) as client,
+            ):
+                before = _Snapshot()
+                response = client.post("/v1/audio/speech/stream", json={"input": "Hello. Goodbye."})
+                exposition = client.get("/metrics").text
+                delta = before.delta()
+
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.text.count("audio_base64"), 2)
+            self.assertIn('device="CPU",model="kokoro",precision="default"', exposition)
+            self.assertNotIn('model="kokoro",precision="int8"', exposition)
+            self.assertEqual(delta["ok"], 1)
+            self.assertEqual(delta["queue_count"], 1)
+            self.assertEqual(delta["rtf_count"], 1)
+            self.assertAlmostEqual(delta["rtf_sum"], delta["generate_sum"])  # two 0.5 s phrases
+            self.assertEqual(delta["in_flight"], 0)
+
     def test_wav_success_records_every_series_once(self):
         with _Patched(self) as app:
             app.speech.return_value.synthesize.return_value = _result(2.0, queue_wait_s=0.25)

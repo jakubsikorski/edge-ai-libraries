@@ -33,6 +33,7 @@ from prometheus_client import (
     generate_latest,
 )
 
+from components.tts.kokoro.kokoro_tts import matches_model_name as is_kokoro_model
 from utils.config_loader import config
 
 
@@ -101,10 +102,11 @@ IN_FLIGHT = Gauge(
 
 def _labels(device: str | None) -> dict:
     tts_cfg = config.models.tts
+    model = str(getattr(tts_cfg, "name", "unknown"))
     return {
-        "model": str(getattr(tts_cfg, "name", "unknown")),
+        "model": model,
         "device": str(device) if device else UNKNOWN_DEVICE,
-        "precision": str(getattr(tts_cfg, "dtype", "unknown")),
+        "precision": "default" if is_kokoro_model(model) else str(getattr(tts_cfg, "dtype", "unknown")),
     }
 
 

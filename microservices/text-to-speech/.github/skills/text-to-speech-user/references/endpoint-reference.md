@@ -75,7 +75,9 @@ unavailable, not that synthesis is unhealthy. Series: `tts_time_to_first_audio_s
 `tts_generate_seconds`, `tts_rtf`, optional `tts_queue_wait_seconds`
 (histograms); `tts_requests_total{outcome="ok|error|timeout"}` (counter);
 `tts_requests_in_flight` (gauge). Labels: `model`, `device`, `precision`,
-`outcome`. Caller-input rejections (400/422), client disconnects and startup
+`outcome`. Kokoro always runs on ONNX Runtime CPU, so its fixed weights are
+labelled `precision="default"` regardless of the configured `dtype`.
+Caller-input rejections (400/422), client disconnects and startup
 warm-up are not counted; 5xx and streams that fail after HTTP 200 count as
 `error`. With several uvicorn workers set `PROMETHEUS_MULTIPROC_DIR` to an
 empty writable directory. Full rules: `docs/user-guide/api-reference.md`.
